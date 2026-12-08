@@ -1,0 +1,27 @@
+{
+  "id": "./",
+  "name": "คลังอุปกรณ์สำนักงาน",
+  "short_name": "คลังสต็อก",
+  "description": "ระบบจัดการสต็อกอุปกรณ์สำนักงาน รับเข้า เบิกออก สแกนบาร์โค้ด และเซ็นลายเซ็น",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F6F4EF",
+  "theme_color": "#1B4D3E",
+  "lang": "th",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

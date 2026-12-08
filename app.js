@@ -2032,8 +2032,18 @@ function bindEvents() {
   });
 }
 
+// ---------- PWA Service Worker ----------
+function registerServiceWorker() {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+}
+
 // ---------- Init ----------
 async function init() {
+  registerServiceWorker();
   initTheme();
   initSignaturePad();
   bindEvents();
