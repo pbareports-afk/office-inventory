@@ -42,6 +42,7 @@ const DEFAULT_DEPARTMENTS = [
 ];
 
 const PAGE_SIZE = 10;
+const SESSION_TTL_MS = 15 * 24 * 60 * 60 * 1000; // 15 days
 
 const state = {
   currentUser: null,
@@ -1596,7 +1597,10 @@ function bindEvents() {
     try {
       const user = await apiLogin(username, password);
       state.currentUser = user;
-      sessionStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(user));
+      localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify({
+        user,
+        expiresAt: Date.now() + SESSION_TTL_MS
+      }));
       $('loginPassword').value = '';
       renderAuthState();
       switchView('dashboard');
@@ -1614,6 +1618,7 @@ function bindEvents() {
   $('logoutBtn').addEventListener('click', () => {
     state.currentUser = null;
     state.slip = [];
+    localStorage.removeItem(STORAGE_KEYS.sessionUser);
     sessionStorage.removeItem(STORAGE_KEYS.sessionUser);
     clearSignaturePad();
     closeMobileDrawer(false);
@@ -2137,11 +2142,18 @@ async function init() {
   bindEvents();
 
   try {
-    const raw = sessionStorage.getItem(STORAGE_KEYS.sessionUser);
+    const raw = localStorage.getItem(STORAGE_KEYS.sessionUser);
     if (raw) {
-      state.currentUser = JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.user && parsed.expiresAt && Date.now() < parsed.expiresAt) {
+        state.currentUser = parsed.user;
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.sessionUser);
+      }
     }
-  } catch (_) {}
+  } catch (_) {
+    localStorage.removeItem(STORAGE_KEYS.sessionUser);
+  }
 
   renderAuthState();
 
