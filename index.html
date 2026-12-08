@@ -1,0 +1,821 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>คลังอุปกรณ์สำนักงาน | ระบบรับเข้า-เบิกออก และสแกนบาร์โค้ด</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;700&family=IBM+Plex+Sans+Thai:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a href="#mainContent" class="skip-link">ข้ามไปยังเนื้อหาหลัก</a>
+
+  <!-- LOGIN SCREEN -->
+  <section id="loginScreen" class="login-screen" aria-label="เข้าสู่ระบบคลังอุปกรณ์สำนักงาน">
+    <div class="login-card">
+      <div class="login-head">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+            <path d="M3 4v12M6 4v12M10 4v12M13 4v12M17 4v12"></path>
+          </svg>
+        </div>
+        <div>
+          <h1>คลังอุปกรณ์สำนักงาน</h1>
+          <p>เข้าสู่ระบบเพื่อเบิกจ่าย รับเข้า และตรวจสอบสต็อก</p>
+        </div>
+      </div>
+
+      <div id="loginError" class="login-error" role="alert" hidden></div>
+
+      <form id="loginForm" style="display:flex; flex-direction:column; gap:14px;" novalidate>
+        <div class="field">
+          <label for="loginUsername">ชื่อผู้ใช้งาน (Username)</label>
+          <input type="text" id="loginUsername" autocomplete="username" required placeholder="กรอกชื่อผู้ใช้งาน">
+        </div>
+        <div class="field">
+          <label for="loginPassword">รหัสผ่าน (Password)</label>
+          <input type="password" id="loginPassword" autocomplete="current-password" required placeholder="กรอกรหัสผ่าน">
+        </div>
+        <button type="submit" id="loginSubmitBtn" class="btn btn-primary btn-full">เข้าสู่ระบบ</button>
+      </form>
+
+      <div class="login-footer-row" style="justify-content: flex-end;">
+        <button type="button" id="loginThemeBtn" class="btn btn-sm">สลับโหมดสว่าง/มืด</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- AUTHENTICATED APP SHELL -->
+  <div id="appShell" class="app-shell" hidden>
+    <div id="sidebarBackdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+    <aside id="appSidebar" class="app-sidebar" aria-label="แถบเมนูด้านข้าง">
+      <div class="sidebar-brand">
+        <div class="brand-block">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square">
+              <path d="M3 4v12M6 4v12M10 4v12M13 4v12M17 4v12"></path>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-title">คลังอุปกรณ์สำนักงาน</span>
+            <span class="brand-sub">Stock &amp; Barcode</span>
+          </div>
+        </div>
+        <button type="button" id="sidebarCollapseBtn" class="btn btn-icon" aria-expanded="true" aria-label="ย่อหรือขยายแถบเมนูด้านข้าง" title="ย่อ/ขยายเมนู">
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+            <path d="M13 5l-5 5 5 5"></path>
+          </svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="เมนูหลัก" role="tablist">
+        <div class="nav-group">
+          <span class="nav-group-label">งานประจำวัน</span>
+          <button type="button" class="sidebar-btn" role="tab" data-view="dashboard" aria-selected="true" aria-controls="view-dashboard" aria-label="ภาพรวมคลัง" title="ภาพรวมคลัง">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <rect x="2" y="2" width="7" height="7"></rect>
+              <rect x="11" y="2" width="7" height="7"></rect>
+              <rect x="2" y="11" width="7" height="7"></rect>
+              <rect x="11" y="11" width="7" height="7"></rect>
+            </svg>
+            <span class="sidebar-btn-label">ภาพรวมคลัง</span>
+          </button>
+          <button type="button" class="sidebar-btn" role="tab" data-view="counter" aria-selected="false" aria-controls="view-counter" aria-label="เบิก-รับสินค้า" title="เบิก-รับสินค้า">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M3 6h14M13 2l4 4-4 4M17 14H3M7 10l-4 4 4 4"></path>
+            </svg>
+            <span class="sidebar-btn-label">เบิก-รับสินค้า</span>
+          </button>
+          <button type="button" class="sidebar-btn" role="tab" data-view="items" aria-selected="false" aria-controls="view-items" aria-label="คลังสินค้า" title="คลังสินค้า">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <rect x="2" y="3" width="16" height="14"></rect>
+              <path d="M2 8h16M7 8v9"></path>
+            </svg>
+            <span class="sidebar-btn-label">คลังสินค้า</span>
+            <span class="nav-count" id="navItemsCount">0</span>
+          </button>
+          <button type="button" class="sidebar-btn" role="tab" data-view="history" aria-selected="false" aria-controls="view-history" aria-label="ประวัติรายการ" title="ประวัติรายการ">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M4 5h12M4 10h12M4 15h8"></path>
+            </svg>
+            <span class="sidebar-btn-label">ประวัติรายการ</span>
+          </button>
+          <button type="button" class="sidebar-btn" role="tab" data-view="alerts" aria-selected="false" aria-controls="view-alerts" aria-label="ใกล้หมดสต็อก" title="ใกล้หมดสต็อก">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M10 3l8 14H2L10 3Z"></path>
+              <path d="M10 9v3M10 14.5h.01"></path>
+            </svg>
+            <span class="sidebar-btn-label">ใกล้หมดสต็อก</span>
+            <span class="nav-count" id="navLowCount">0</span>
+          </button>
+        </div>
+
+        <div id="adminNavGroup" class="nav-group" hidden>
+          <span class="nav-group-label">ผู้ดูแลระบบ (Admin)</span>
+          <button type="button" class="sidebar-btn" role="tab" data-view="reports" aria-selected="false" aria-controls="view-reports" aria-label="สรุปตามช่วงวันที่" title="สรุปตามช่วงวันที่">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <path d="M3 16h14M5 16V9M10 16V4M15 16v-5"></path>
+            </svg>
+            <span class="sidebar-btn-label">สรุปตามช่วงวันที่</span>
+          </button>
+          <button type="button" class="sidebar-btn" role="tab" data-view="users" aria-selected="false" aria-controls="view-users" aria-label="จัดการผู้ใช้งาน" title="จัดการผู้ใช้งาน">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <circle cx="8" cy="7" r="3"></circle>
+              <path d="M2 17c0-3 2.5-5 6-5s6 2 6 5"></path>
+              <path d="M15 8h4M17 6v4"></path>
+            </svg>
+            <span class="sidebar-btn-label">จัดการผู้ใช้งาน</span>
+            <span class="nav-count" id="navUsersCount">0</span>
+          </button>
+        </div>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="user-card">
+          <div class="user-initials" id="sidebarUserInitials" aria-hidden="true">AD</div>
+          <div class="user-meta">
+            <span class="user-name" id="sidebarUserName">-</span>
+            <span class="user-role" id="sidebarUserRole">-</span>
+          </div>
+        </div>
+        <button type="button" id="changePwdBtn" class="btn btn-sm btn-full" aria-label="เปลี่ยนรหัสผ่าน" title="เปลี่ยนรหัสผ่าน" hidden>
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+            <rect x="4" y="9" width="12" height="8"></rect>
+            <path d="M7 9V6a3 3 0 0 1 6 0v3"></path>
+          </svg>
+          <span class="logout-label">เปลี่ยนรหัสผ่าน</span>
+        </button>
+        <button type="button" id="logoutBtn" class="btn btn-sm btn-full" aria-label="ออกจากระบบ" title="ออกจากระบบ">
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+            <path d="M8 3H3v14h5M13 6l4 4-4 4M17 10H7"></path>
+          </svg>
+          <span class="logout-label">ออกจากระบบ</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="app-content-col">
+      <header class="app-header">
+        <div class="header-inner">
+          <div class="header-left">
+            <button type="button" id="mobileMenuBtn" class="btn btn-sm mobile-menu-btn" aria-expanded="false" aria-controls="appSidebar">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <path d="M3 5h14M3 10h14M3 15h14"></path>
+              </svg>
+              <span>เมนู</span>
+            </button>
+            <h1 id="activePageHeading" class="page-heading">ภาพรวมคลัง</h1>
+          </div>
+
+          <div class="header-actions">
+            <button type="button" id="connStatusBtn" class="conn-pill" data-mode="local" aria-label="ตั้งค่าการเชื่อมต่อ Google Sheets">
+              <span class="conn-dot" aria-hidden="true"></span>
+              <span class="conn-label-text" id="connStatusText">โหมดทดลอง (Local)</span>
+            </button>
+
+            <button type="button" id="syncBtn" class="btn btn-icon" aria-label="รีเฟรชข้อมูลสต็อก" title="รีเฟรชข้อมูลสต็อก">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <path d="M17 10a7 7 0 1 1-2.05-4.95L17 7"></path>
+                <path d="M17 3v4h-4"></path>
+              </svg>
+            </button>
+
+            <button type="button" id="themeToggleBtn" class="btn btn-icon" aria-label="สลับโหมดสว่างหรือมืด" title="สลับโหมดสว่างหรือมืด">
+              <svg id="themeIcon" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <path d="M16.5 12.2A7 7 0 0 1 7.8 3.5a7 7 0 1 0 8.7 8.7Z"></path>
+              </svg>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main id="mainContent" class="app-main">
+        <div id="globalError" class="error-banner" role="alert" hidden>
+          <span id="globalErrorText">เกิดข้อผิดพลาดในการเชื่อมต่อ</span>
+          <button type="button" id="retrySyncBtn" class="btn btn-sm">ลองใหม่</button>
+        </div>
+
+        <div id="loadingBanner" class="state-box" role="status" aria-live="polite" hidden>
+          <h3>กำลังโหลดข้อมูลสต็อก...</h3>
+          <p>กรุณารอสักครู่ ระบบกำลังดึงข้อมูลล่าสุดจากฐานข้อมูล</p>
+        </div>
+
+        <!-- VIEW 0: Dedicated Dashboard Page -->
+        <section id="view-dashboard" class="view-panel" role="tabpanel" aria-label="หน้าภาพรวมคลังอุปกรณ์สำนักงาน">
+          <div class="quick-actions-row">
+            <button type="button" id="dashGoOutBtn" class="btn btn-out">เบิกออกสินค้า (-)</button>
+            <button type="button" id="dashGoInBtn" class="btn btn-primary">รับเข้าสินค้า (+)</button>
+            <button type="button" id="dashAddItemBtn" class="btn">เพิ่มสินค้าใหม่ + สแกนบาร์โค้ด</button>
+          </div>
+
+          <div class="ledger-strip" aria-label="สรุปสถานะคลังปัจจุบัน">
+            <div class="metric-cell">
+              <span class="metric-label">รายการสินค้าทั้งหมด</span>
+              <span class="metric-value" id="statTotalSkus">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">จำนวนคงเหลือรวม (หน่วย)</span>
+              <span class="metric-value" id="statTotalUnits">0</span>
+            </div>
+            <div class="metric-cell" id="statLowCard">
+              <span class="metric-label">สินค้าต่ำกว่าจุดสั่งซื้อ</span>
+              <span class="metric-value" id="statLowCount">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">รายการรับ-เบิกวันนี้</span>
+              <span class="metric-value" id="statTodayTx">0</span>
+            </div>
+          </div>
+
+          <div class="dashboard-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">รายการใกล้หมดสต็อก</h2>
+                  <p class="panel-desc">สินค้าที่คงเหลือน้อยกว่าหรือเท่ากับจุดสั่งซื้อขั้นต่ำ</p>
+                </div>
+                <button type="button" class="btn btn-sm" data-view="alerts">ดูทั้งหมด</button>
+              </div>
+              <ul id="dashLowList" class="alert-list"></ul>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">ความเคลื่อนไหวล่าสุด</h2>
+                  <p class="panel-desc">รายการรับเข้าและเบิกออก 6 รายการล่าสุด</p>
+                </div>
+                <button type="button" class="btn btn-sm" data-view="history">ดูประวัติ</button>
+              </div>
+              <ul id="dashRecentList" class="mini-log-list"></ul>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 1: Clean Single-Focus Counter (Stock Out / In / Adjust) -->
+        <section id="view-counter" class="view-panel" role="tabpanel" aria-label="หน้าเบิกออกและรับเข้าสินค้า" hidden>
+          <div class="counter-single">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">บันทึกรับเข้า / เบิกออกสินค้า</h2>
+                  <p class="panel-desc">สแกนบาร์โค้ดจากตัวสินค้าจริง ยิงด้วยเครื่องสแกน USB หรือพิมพ์ชื่อสินค้าเพื่อเพิ่มลงรายการ</p>
+                </div>
+              </div>
+
+              <div class="mode-switch" role="group" aria-label="เลือกประเภทรายการ">
+                <button type="button" class="mode-btn" data-mode="OUT" aria-pressed="true">เบิกออก (-)</button>
+                <button type="button" class="mode-btn" data-mode="IN" aria-pressed="false">รับเข้า (+)</button>
+                <button type="button" class="mode-btn" data-mode="ADJUST" aria-pressed="false">ปรับยอดจริง</button>
+              </div>
+
+              <div class="scan-bar">
+                <div class="scan-input-wrap">
+                  <label for="quickScanInput" class="sr-only">ยิงบาร์โค้ด หรือพิมพ์ชื่อสินค้า</label>
+                  <input
+                    type="search"
+                    id="quickScanInput"
+                    placeholder="ยิงบาร์โค้ดสินค้า หรือพิมพ์รหัส / ชื่อสินค้า แล้วกด Enter..."
+                    autocomplete="off"
+                  >
+                  <div id="lookupResults" class="lookup-results" hidden></div>
+                </div>
+                <button type="button" id="openScannerBtn" class="btn btn-primary">
+                  <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                    <path d="M3 5v10M6 5v10M10 5v10M13 5v10M17 5v10"></path>
+                  </svg>
+                  <span>สแกนบาร์โค้ด</span>
+                </button>
+              </div>
+
+              <form id="txForm" novalidate>
+                <div id="slipList" class="slip-list" aria-live="polite"></div>
+
+                <div class="form-grid-2" style="margin-bottom: 12px;">
+                  <div class="field">
+                    <label for="txActor">ชื่อผู้เบิก / ผู้รับเข้า *</label>
+                    <input type="text" id="txActor" required placeholder="เช่น สมชาย ใจดี">
+                  </div>
+                  <div class="field">
+                    <label for="txDepartment">แผนก / ฝ่าย</label>
+                    <select id="txDepartment"></select>
+                  </div>
+                </div>
+
+                <div class="form-grid-2" style="margin-bottom: 14px;">
+                  <div class="field">
+                    <label for="txRefNo">เลขที่เอกสาร / PO (ถ้ามี)</label>
+                    <input type="text" id="txRefNo" placeholder="เช่น PO-2026-014">
+                  </div>
+                  <div class="field">
+                    <label for="txNote">หมายเหตุ</label>
+                    <input type="text" id="txNote" placeholder="ระบุเหตุผลหรือการใช้งาน">
+                  </div>
+                </div>
+
+                <!-- Signature Pad (Shown for Stock Out) -->
+                <div id="signatureSection" class="signature-box">
+                  <div class="signature-head">
+                    <label for="signatureCanvas">ลายเซ็นพนักงานผู้เบิกสินค้า *</label>
+                    <button type="button" id="clearSignatureBtn" class="btn btn-sm">ล้างลายเซ็น</button>
+                  </div>
+                  <div class="signature-pad-wrap">
+                    <canvas id="signatureCanvas" class="signature-canvas" width="520" height="150" aria-label="ช่องเซ็นลายเซ็นผู้เบิกสินค้า"></canvas>
+                    <div class="signature-guide" aria-hidden="true"></div>
+                  </div>
+                  <div id="signatureStatus" class="signature-status">ใช้นิ้วหรือเมาส์เซ็นชื่อลงในกรอบด้านบนก่อนกดยืนยันเบิกออก</div>
+                </div>
+
+                <div style="display: flex; gap: 10px; justify-content: flex-end; flex-wrap: wrap;">
+                  <button type="button" id="clearSlipBtn" class="btn">ล้างรายการ</button>
+                  <button type="submit" id="submitTxBtn" class="btn btn-out">ยืนยันเบิกออก</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: Inventory Master (No QR Labels) -->
+        <section id="view-items" class="view-panel" role="tabpanel" aria-label="ทะเบียนสินค้าทั้งหมด" hidden>
+          <div class="toolbar">
+            <div class="toolbar-filters">
+              <label for="itemSearchInput" class="sr-only">ค้นหาสินค้าในคลัง</label>
+              <input type="search" id="itemSearchInput" placeholder="ค้นหารหัสบาร์โค้ด, ชื่อสินค้า หรือตำแหน่งเก็บ...">
+              <label for="itemCategoryFilter" class="sr-only">กรองตามหมวดหมู่</label>
+              <select id="itemCategoryFilter">
+                <option value="">ทุกหมวดหมู่</option>
+              </select>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" id="addItemBtn" class="btn btn-primary">เพิ่มสินค้าใหม่</button>
+            </div>
+          </div>
+
+          <div id="itemsEmptyState" class="state-box" hidden>
+            <h3>ไม่พบรายการสินค้า</h3>
+            <p>ลองเปลี่ยนคำค้นหา หรือกดปุ่มเพิ่มสินค้าใหม่แล้วสแกนบาร์โค้ดจากตัวสินค้าจริงได้เลย</p>
+            <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary" id="emptyAddItemBtn">เพิ่มสินค้าใหม่</button>
+            </div>
+          </div>
+
+          <div class="table-wrap" id="itemsTableWrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>รหัสบาร์โค้ด / SKU</th>
+                  <th>ชื่อสินค้า</th>
+                  <th>หมวดหมู่</th>
+                  <th>ตำแหน่งเก็บ</th>
+                  <th class="num-col">คงเหลือ</th>
+                  <th class="num-col">ขั้นต่ำ</th>
+                  <th>สถานะ</th>
+                  <th class="num-col">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody id="itemsTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="mobile-cards" id="itemsMobileCards"></div>
+        </section>
+
+        <!-- VIEW 3: Transaction History -->
+        <section id="view-history" class="view-panel" role="tabpanel" aria-label="ประวัติการรับเข้าและเบิกออก" hidden>
+          <div class="toolbar">
+            <div class="toolbar-filters">
+              <label for="historySearchInput" class="sr-only">ค้นหาประวัติรายการ</label>
+              <input type="search" id="historySearchInput" placeholder="ค้นหาสินค้า, ผู้เบิก, แผนก หรือเลขที่เอกสาร...">
+              <label for="historyTypeFilter" class="sr-only">กรองประเภทรายการ</label>
+              <select id="historyTypeFilter">
+                <option value="">ทุกประเภท</option>
+                <option value="OUT">เบิกออก</option>
+                <option value="IN">รับเข้า</option>
+                <option value="ADJUST">ปรับยอด</option>
+              </select>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" id="exportCsvBtn" class="btn">ส่งออก Excel (CSV)</button>
+            </div>
+          </div>
+
+          <div id="historyEmptyState" class="state-box" hidden>
+            <h3>ยังไม่มีประวัติรายการ</h3>
+            <p>เมื่อมีการรับเข้าหรือเบิกออกสินค้า ประวัติทั้งหมดจะแสดงที่นี่โดยอัตโนมัติ</p>
+          </div>
+
+          <div class="table-wrap" id="historyTableWrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>วัน-เวลา</th>
+                  <th>ประเภท</th>
+                  <th>สินค้า</th>
+                  <th class="num-col">เปลี่ยนแปลง</th>
+                  <th class="num-col">คงเหลือหลังทำ</th>
+                  <th>ผู้ทำรายการ / แผนก</th>
+                  <th>ลายเซ็น / หมายเหตุ</th>
+                </tr>
+              </thead>
+              <tbody id="historyTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="mobile-cards" id="historyMobileCards"></div>
+        </section>
+
+        <!-- VIEW 4: Low Stock Alerts -->
+        <section id="view-alerts" class="view-panel" role="tabpanel" aria-label="รายการสินค้าใกล้หมดสต็อก" hidden>
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">รายการที่ต้องสั่งซื้อเพิ่ม</h2>
+                <p class="panel-desc">แสดงเฉพาะสินค้าที่ยอดคงเหลือน้อยกว่าหรือเท่ากับจุดสั่งซื้อขั้นต่ำ (Min Stock)</p>
+              </div>
+            </div>
+            <div id="alertsContainer"></div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: Admin Summary Reports (Date Range) -->
+        <section id="view-reports" class="view-panel" role="tabpanel" aria-label="หน้าสรุปข้อมูลตามช่วงวันที่" hidden>
+          <form id="reportFilterForm" class="date-filter-bar">
+            <div class="field">
+              <label for="reportStartDate">ตั้งแต่วันที่</label>
+              <input type="date" id="reportStartDate">
+            </div>
+            <div class="field">
+              <label for="reportEndDate">ถึงวันที่</label>
+              <input type="date" id="reportEndDate">
+            </div>
+            <div class="preset-group" aria-label="เลือกช่วงเวลาด่วน">
+              <button type="button" class="btn btn-sm" data-range-preset="today">วันนี้</button>
+              <button type="button" class="btn btn-sm" data-range-preset="7d">7 วันล่าสุด</button>
+              <button type="button" class="btn btn-sm" data-range-preset="month">เดือนนี้</button>
+              <button type="button" class="btn btn-sm" data-range-preset="all">ทั้งหมด</button>
+            </div>
+            <div style="display:flex; gap:8px; margin-left:auto; flex-wrap:wrap;">
+              <button type="submit" class="btn btn-primary">ดึงข้อมูลสรุป</button>
+              <button type="button" id="exportReportCsvBtn" class="btn">ส่งออกรายงาน CSV</button>
+            </div>
+          </form>
+
+          <div class="ledger-strip" aria-label="ตัวเลขสรุปตามช่วงวันที่เลือก">
+            <div class="metric-cell">
+              <span class="metric-label">จำนวนรายการในช่วงนี้</span>
+              <span class="metric-value" id="repTotalTx">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">ยอดรับเข้ารวม (หน่วย)</span>
+              <span class="metric-value" id="repTotalIn">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">ยอดเบิกออกรวม (หน่วย)</span>
+              <span class="metric-value" id="repTotalOut">0</span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-label">จำนวนแผนกที่มีการเบิก</span>
+              <span class="metric-value" id="repDeptCount">0</span>
+            </div>
+          </div>
+
+          <div class="report-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">สรุปยอดเบิกออกแยกตามแผนก</h2>
+                  <p class="panel-desc" id="repRangeLabel">ช่วงวันที่ที่เลือก</p>
+                </div>
+              </div>
+              <div id="repDeptBreakdown"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">สินค้าที่ถูกเบิกสูงสุด</h2>
+                  <p class="panel-desc">เรียงตามจำนวนหน่วยที่เบิกออกมากที่สุด</p>
+                </div>
+              </div>
+              <div id="repTopItems"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 6: Admin User Management -->
+        <section id="view-users" class="view-panel" role="tabpanel" aria-label="จัดการผู้ใช้งานระบบ" hidden>
+          <div class="toolbar">
+            <div class="toolbar-filters">
+              <label for="userSearchInput" class="sr-only">ค้นหาผู้ใช้งาน</label>
+              <input type="search" id="userSearchInput" placeholder="ค้นหาชื่อผู้ใช้, ชื่อ-นามสกุล หรือแผนก...">
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" id="addUserBtn" class="btn btn-primary">เพิ่มผู้ใช้งานใหม่</button>
+            </div>
+          </div>
+
+          <div id="usersEmptyState" class="state-box" hidden>
+            <h3>ไม่พบรายชื่อผู้ใช้งาน</h3>
+            <p>ลองเปลี่ยนคำค้นหา หรือกดเพิ่มผู้ใช้งานใหม่</p>
+          </div>
+
+          <div class="table-wrap" id="usersTableWrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th>ชื่อผู้ใช้ (Username)</th>
+                  <th>ชื่อ-นามสกุล</th>
+                  <th>แผนก / ฝ่าย</th>
+                  <th>สิทธิ์การใช้งาน</th>
+                  <th class="num-col">จัดการ</th>
+                </tr>
+              </thead>
+              <tbody id="usersTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="mobile-cards" id="usersMobileCards"></div>
+        </section>
+      </main>
+
+      <footer class="app-footer">
+        <span>คลังอุปกรณ์สำนักงาน (GitHub Pages + Google Apps Script &amp; Google Sheets)</span>
+        <span id="lastSyncLabel">ซิงค์ล่าสุด: ยังไม่ได้เชื่อมต่อ Google Sheets</span>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav id="mobileBottomNav" class="mobile-nav" aria-label="เมนูหลักบนมือถือ" role="tablist" hidden>
+    <button type="button" class="mobile-nav-btn" role="tab" data-view="dashboard" aria-selected="true">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+        <rect x="2" y="2" width="7" height="7"></rect>
+        <rect x="11" y="2" width="7" height="7"></rect>
+        <rect x="2" y="11" width="7" height="7"></rect>
+        <rect x="11" y="11" width="7" height="7"></rect>
+      </svg>
+      <span>ภาพรวม</span>
+      <span class="mobile-badge" id="mobileLowCount" hidden>0</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" role="tab" data-view="counter" aria-selected="false">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+        <path d="M3 6h14M13 2l4 4-4 4M17 14H3M7 10l-4 4 4 4"></path>
+      </svg>
+      <span>เบิก-รับ</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" role="tab" data-view="items" aria-selected="false">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+        <rect x="2" y="3" width="16" height="14"></rect>
+        <path d="M2 8h16M7 8v9"></path>
+      </svg>
+      <span>สินค้า</span>
+    </button>
+    <button type="button" class="mobile-nav-btn" role="tab" data-view="history" aria-selected="false">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+        <path d="M4 5h12M4 10h12M4 15h8"></path>
+      </svg>
+      <span>ประวัติ</span>
+    </button>
+  </nav>
+
+  <!-- DIALOG 1: Add / Edit Item (with Barcode Scanner button) -->
+  <dialog id="itemDialog" class="app-dialog" aria-labelledby="itemDialogTitle">
+    <div class="dialog-head">
+      <h2 id="itemDialogTitle">เพิ่มสินค้าใหม่</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="itemDialog" aria-label="ปิดหน้าต่าง">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <form id="itemForm">
+      <div class="dialog-body">
+        <input type="hidden" id="itemIsEdit" value="false">
+        <input type="hidden" id="itemOriginalSku" value="">
+
+        <div class="field">
+          <label for="itemSku">รหัสบาร์โค้ดสินค้า / SKU</label>
+          <div style="display: flex; gap: 8px;">
+            <input type="text" id="itemSku" placeholder="สแกนบาร์โค้ดบนกล่องสินค้า หรือเว้นว่างให้สร้างอัตโนมัติ">
+            <button type="button" id="scanItemBarcodeBtn" class="btn btn-primary" aria-label="เปิดกล้องสแกนบาร์โค้ดจากตัวสินค้า">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+                <path d="M3 5v10M6 5v10M10 5v10M13 5v10M17 5v10"></path>
+              </svg>
+              <span>สแกน</span>
+            </button>
+          </div>
+          <span class="field-hint">รองรับบาร์โค้ดมาตรฐานบนตัวสินค้าจริง (EAN-13, Code 128, UPC) ทั้งกล้องมือถือและเครื่องยิง USB</span>
+        </div>
+
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="itemName">ชื่อสินค้า *</label>
+            <input type="text" id="itemName" required placeholder="เช่น กระดาษ A4 80 แกรม Double A">
+          </div>
+          <div class="field">
+            <label for="itemCategory">หมวดหมู่ *</label>
+            <select id="itemCategory" required></select>
+          </div>
+        </div>
+
+        <div class="form-grid-3">
+          <div class="field">
+            <label for="itemUnit">หน่วยนับ *</label>
+            <input type="text" id="itemUnit" required value="ชิ้น" placeholder="รีม, กล่อง, ด้าม">
+          </div>
+          <div class="field" id="itemQtyWrap">
+            <label for="itemQty">จำนวนตั้งต้น</label>
+            <input type="number" id="itemQty" min="0" value="0">
+          </div>
+          <div class="field">
+            <label for="itemMinStock">จุดสั่งซื้อขั้นต่ำ</label>
+            <input type="number" id="itemMinStock" min="0" value="5">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="itemLocation">ตำแหน่งจัดเก็บ (ชั้นวาง / ตู้)</label>
+          <input type="text" id="itemLocation" placeholder="เช่น ตู้ A ชั้น 2">
+        </div>
+
+        <div class="field">
+          <label for="itemNote">รายละเอียดเพิ่มเติม</label>
+          <textarea id="itemNote" placeholder="รุ่น, สี, หรือข้อมูลผู้ขาย"></textarea>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog="itemDialog">ยกเลิก</button>
+        <button type="submit" class="btn btn-primary" id="saveItemBtn">บันทึกสินค้า</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 2: Barcode Scanner (Supports 1D Product Barcodes + QR) -->
+  <dialog id="scannerDialog" class="app-dialog" aria-labelledby="scannerDialogTitle">
+    <div class="dialog-head">
+      <h2 id="scannerDialogTitle">สแกนบาร์โค้ดสินค้า</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="scannerDialog" aria-label="ปิดกล้องสแกน">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div id="qrReader" class="qr-reader-box">
+        <span>กำลังเตรียมกล้อง...</span>
+      </div>
+      <p id="scannerStatus" class="field-hint" style="margin: 0;">นำกล้องส่องให้เส้นบาร์โค้ดบนตัวสินค้าอยู่ในกรอบแนวนอน</p>
+      <div class="field">
+        <label for="manualQrInput">หรือกรอกเลขบาร์โค้ดด้วยตนเอง (กรณีไม่มีกล้อง)</label>
+        <div style="display: flex; gap: 8px;">
+          <input type="text" id="manualQrInput" placeholder="เช่น 8851234567890">
+          <button type="button" id="manualQrApplyBtn" class="btn btn-primary">ใช้รหัสนี้</button>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="scannerDialog">ปิด</button>
+    </div>
+  </dialog>
+
+  <!-- DIALOG 3: Settings / Google Sheets Connection -->
+  <dialog id="settingsDialog" class="app-dialog" aria-labelledby="settingsDialogTitle">
+    <div class="dialog-head">
+      <h2 id="settingsDialogTitle">ตั้งค่าเชื่อมต่อ Google Sheets</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="settingsDialog" aria-label="ปิดหน้าต่างตั้งค่า">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <form id="settingsForm">
+      <div class="dialog-body">
+        <div class="field">
+          <label for="gasUrlInput">Google Apps Script Web App URL</label>
+          <input type="url" id="gasUrlInput" placeholder="https://script.google.com/macros/s/.../exec">
+          <span class="field-hint">เว้นว่างไว้เพื่อใช้งานโหมดทดลอง (เก็บข้อมูลในเครื่อง) หรือวาง URL หลัง Deploy Code.gs เพื่อซิงค์กับ Google Sheets จริง</span>
+        </div>
+        <div class="field">
+          <label for="gasPinInput">รหัส PIN (ถ้าตั้งไว้ใน Code.gs)</label>
+          <input type="password" id="gasPinInput" placeholder="เว้นว่างหากไม่ได้ตั้ง PIN">
+        </div>
+        <div id="connTestResult" class="field-hint" aria-live="polite"></div>
+      </div>
+      <div class="dialog-foot" style="justify-content: space-between; flex-wrap: wrap;">
+        <button type="button" id="testConnBtn" class="btn">ทดสอบการเชื่อมต่อ</button>
+        <div style="display: flex; gap: 8px;">
+          <button type="button" class="btn" data-close-dialog="settingsDialog">ยกเลิก</button>
+          <button type="submit" class="btn btn-primary">บันทึกและเชื่อมต่อ</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 4: Add User (Admin) -->
+  <dialog id="userDialog" class="app-dialog" aria-labelledby="userDialogTitle">
+    <div class="dialog-head">
+      <h2 id="userDialogTitle">เพิ่มผู้ใช้งานใหม่</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="userDialog" aria-label="ปิดหน้าต่างเพิ่มผู้ใช้งาน">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <form id="userForm">
+      <div class="dialog-body">
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="newUsername">ชื่อผู้ใช้ (Username) *</label>
+            <input type="text" id="newUsername" required placeholder="ภาษาอังกฤษ เช่น somchai">
+          </div>
+          <div class="field">
+            <label for="newUserPassword">รหัสผ่าน *</label>
+            <input type="password" id="newUserPassword" required minlength="4" placeholder="อย่างน้อย 4 ตัวอักษร">
+          </div>
+        </div>
+        <div class="field">
+          <label for="newUserFullName">ชื่อ-นามสกุล *</label>
+          <input type="text" id="newUserFullName" required placeholder="เช่น สมชาย ใจดี">
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="newUserDepartment">แผนก / ฝ่าย</label>
+            <select id="newUserDepartment"></select>
+          </div>
+          <div class="field">
+            <label for="newUserRole">สิทธิ์การใช้งาน *</label>
+            <select id="newUserRole" required>
+              <option value="STAFF">พนักงานทั่วไป (Staff)</option>
+              <option value="ADMIN">ผู้ดูแลระบบ (Admin)</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog="userDialog">ยกเลิก</button>
+        <button type="submit" class="btn btn-primary">บันทึกผู้ใช้งาน</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- DIALOG 5: Signature Viewer -->
+  <dialog id="signatureDialog" class="app-dialog" aria-labelledby="signatureDialogTitle">
+    <div class="dialog-head">
+      <h2 id="signatureDialogTitle">หลักฐานลายเซ็นการเบิกสินค้า</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="signatureDialog" aria-label="ปิดหน้าต่างลายเซ็น">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div id="sigMetaInfo" class="field-hint" style="color: var(--ink-primary);"></div>
+      <div class="sig-preview-frame">
+        <img id="sigPreviewImg" src="" width="360" height="104" alt="ลายเซ็นพนักงานผู้เบิกสินค้า">
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="signatureDialog">ปิด</button>
+    </div>
+  </dialog>
+
+  <!-- DIALOG 6: Change Own Password (Admin) -->
+  <dialog id="passwordDialog" class="app-dialog" aria-labelledby="passwordDialogTitle">
+    <div class="dialog-head">
+      <h2 id="passwordDialogTitle">เปลี่ยนรหัสผ่านส่วนตัว</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="passwordDialog" aria-label="ปิดหน้าต่างเปลี่ยนรหัสผ่าน">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <form id="passwordForm">
+      <div class="dialog-body">
+        <div class="field">
+          <label for="curPwdInput">รหัสผ่านปัจจุบัน *</label>
+          <input type="password" id="curPwdInput" autocomplete="current-password" required placeholder="กรอกรหัสผ่านปัจจุบัน">
+        </div>
+        <div class="field">
+          <label for="newPwdInput">รหัสผ่านใหม่ *</label>
+          <input type="password" id="newPwdInput" autocomplete="new-password" required minlength="4" placeholder="อย่างน้อย 4 ตัวอักษร">
+        </div>
+        <div class="field">
+          <label for="confirmPwdInput">ยืนยันรหัสผ่านใหม่ *</label>
+          <input type="password" id="confirmPwdInput" autocomplete="new-password" required minlength="4" placeholder="กรอกรหัสผ่านใหม่อีกครั้ง">
+        </div>
+      </div>
+      <div class="dialog-foot">
+        <button type="button" class="btn" data-close-dialog="passwordDialog">ยกเลิก</button>
+        <button type="submit" class="btn btn-primary">บันทึกรหัสผ่านใหม่</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,2056 @@
+// Optional: paste your deployed Google Apps Script Web App URL here before pushing to GitHub Pages
+// so every staff member connects automatically without typing the URL.
+const DEFAULT_GAS_URL = '';
+
+const STORAGE_KEYS = {
+  gasUrl: 'office_inv_gas_url',
+  gasPin: 'office_inv_gas_pin',
+  theme: 'office_inv_theme',
+  localData: 'office_inv_local_data_v1',
+  localUsers: 'office_inv_local_users_v1',
+  sessionUser: 'office_inv_session_user_v1',
+  lastActor: 'office_inv_last_actor',
+  lastDept: 'office_inv_last_dept'
+};
+
+const VIEW_TITLES = {
+  dashboard: 'ภาพรวมคลัง',
+  counter: 'เบิก-รับสินค้า',
+  items: 'คลังสินค้า',
+  history: 'ประวัติรายการ',
+  alerts: 'ใกล้หมดสต็อก',
+  reports: 'สรุปตามช่วงวันที่',
+  users: 'จัดการผู้ใช้งาน'
+};
+
+const DEFAULT_CATEGORIES = [
+  'กระดาษและสมุด',
+  'เครื่องเขียน',
+  'หมึกพิมพ์และโทนเนอร์',
+  'แฟ้มและอุปกรณ์จัดเก็บ',
+  'อุปกรณ์ไอทีและสายไฟ',
+  'ของใช้สำนักงานทั่วไป'
+];
+
+const DEFAULT_DEPARTMENTS = [
+  'ฝ่ายบุคคลและธุรการ',
+  'ฝ่ายบัญชีและการเงิน',
+  'ฝ่ายขายและการตลาด',
+  'ฝ่ายไอที',
+  'ฝ่ายปฏิบัติการ',
+  'ผู้บริหาร'
+];
+
+const state = {
+  currentUser: null,
+  items: [],
+  transactions: [],
+  users: [],
+  reportTx: [],
+  reportRange: { startDate: '', endDate: '' },
+  categories: [...DEFAULT_CATEGORIES],
+  departments: [...DEFAULT_DEPARTMENTS],
+  activeView: 'dashboard',
+  txMode: 'OUT', // OUT | IN | ADJUST
+  slip: [],
+  gasUrl: localStorage.getItem(STORAGE_KEYS.gasUrl) || DEFAULT_GAS_URL,
+  gasPin: localStorage.getItem(STORAGE_KEYS.gasPin) || '',
+  loading: false,
+  lastSync: null
+};
+
+let html5QrInstance = null;
+let scannerTarget = 'counter'; // 'counter' | 'itemForm'
+const loadedScripts = {};
+
+// Signature Pad state
+let sigCanvas = null;
+let sigCtx = null;
+let sigDrawing = false;
+let sigHasInk = false;
+
+// ---------- DOM & Format Helpers ----------
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatDateTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleString('th-TH', {
+    year: '2-digit',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit'
+  });
+}
+
+function toInputDate(dateObj) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function isSameLocalDay(iso) {
+  if (!iso) return false;
+  const d = new Date(iso);
+  const now = new Date();
+  return d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+}
+
+function showToast(message, isError = false) {
+  const region = $('toastRegion');
+  const el = document.createElement('div');
+  el.className = 'toast' + (isError ? ' is-error' : '');
+  el.textContent = message;
+  region.appendChild(el);
+  setTimeout(() => el.remove(), 3600);
+}
+
+function setGlobalError(msg) {
+  const banner = $('globalError');
+  if (!msg) {
+    banner.hidden = true;
+    return;
+  }
+  $('globalErrorText').textContent = msg;
+  banner.hidden = false;
+}
+
+function setLoading(isLoading) {
+  state.loading = isLoading;
+  $('loadingBanner').hidden = !isLoading;
+  $('syncBtn').disabled = isLoading;
+}
+
+function loadScriptOnce(src) {
+  if (loadedScripts[src]) return loadedScripts[src];
+  loadedScripts[src] = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = resolve;
+    s.onerror = () => reject(new Error('ไม่สามารถโหลดไลบรารีจาก ' + src));
+    document.body.appendChild(s);
+  });
+  return loadedScripts[src];
+}
+
+// ---------- Local Storage Store (Demo Mode) ----------
+function readLocalStore() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.localData);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        items: Array.isArray(parsed.items) ? parsed.items : [],
+        transactions: Array.isArray(parsed.transactions) ? parsed.transactions : []
+      };
+    }
+  } catch (_) {}
+  return { items: [], transactions: [] };
+}
+
+function writeLocalStore(items, transactions) {
+  localStorage.setItem(STORAGE_KEYS.localData, JSON.stringify({ items, transactions }));
+}
+
+function readLocalUsers() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.localUsers);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch (_) {}
+  const initial = [
+    {
+      username: 'admin',
+      password: 'admin1234',
+      fullName: 'ผู้ดูแลคลัง (Admin)',
+      department: 'ฝ่ายบุคคลและธุรการ',
+      role: 'ADMIN',
+      createdAt: new Date().toISOString()
+    }
+  ];
+  localStorage.setItem(STORAGE_KEYS.localUsers, JSON.stringify(initial));
+  return initial;
+}
+
+function writeLocalUsers(users) {
+  localStorage.setItem(STORAGE_KEYS.localUsers, JSON.stringify(users));
+}
+
+function seedSampleLocalData() {
+  const now = new Date().toISOString();
+  const sampleItems = [
+    {
+      sku: '8851234000011',
+      name: 'กระดาษถ่ายเอกสาร A4 80 แกรม',
+      category: 'กระดาษและสมุด',
+      unit: 'รีม',
+      qty: 24,
+      minStock: 10,
+      location: 'ตู้ A ชั้น 1',
+      note: 'ตัวอย่างสินค้าสำหรับทดสอบ',
+      updatedAt: now
+    },
+    {
+      sku: '8851234000028',
+      name: 'ปากกาลูกลื่นสีน้ำเงิน 0.5 มม.',
+      category: 'เครื่องเขียน',
+      unit: 'กล่อง',
+      qty: 3,
+      minStock: 5,
+      location: 'ตู้ B ชั้น 2',
+      note: 'ตัวอย่างสินค้าใกล้หมด',
+      updatedAt: now
+    },
+    {
+      sku: '8851234000035',
+      name: 'หมึกพิมพ์เลเซอร์ สีดำ',
+      category: 'หมึกพิมพ์และโทนเนอร์',
+      unit: 'ตลับ',
+      qty: 6,
+      minStock: 2,
+      location: 'ตู้ C ชั้น 1',
+      note: 'ตัวอย่างสินค้าสำหรับทดสอบ',
+      updatedAt: now
+    }
+  ];
+  const sampleTx = [
+    {
+      txId: 'TX-' + Date.now(),
+      timestamp: now,
+      type: 'IN',
+      sku: '8851234000011',
+      itemName: 'กระดาษถ่ายเอกสาร A4 80 แกรม',
+      qtyChange: 24,
+      qtyAfter: 24,
+      actor: state.currentUser ? state.currentUser.fullName : 'ผู้ดูแลคลัง',
+      department: 'ฝ่ายบุคคลและธุรการ',
+      refNo: 'SAMPLE',
+      note: 'เติมข้อมูลตัวอย่างสำหรับทดสอบ',
+      signature: ''
+    }
+  ];
+  writeLocalStore(sampleItems, sampleTx);
+  state.items = sampleItems;
+  state.transactions = sampleTx;
+  renderAll();
+  showToast('เติมข้อมูลตัวอย่าง 3 รายการแล้ว');
+}
+
+function generateLocalSku() {
+  let maxNum = 0;
+  for (const item of state.items) {
+    const m = /^OFF-(\d+)$/i.exec(item.sku);
+    if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+  }
+  return 'OFF-' + String(maxNum + 1).padStart(3, '0');
+}
+
+// ---------- Data API Layer ----------
+function isSheetsConnected() {
+  return Boolean(state.gasUrl && state.gasUrl.trim());
+}
+
+async function postToGas(payload) {
+  const res = await fetch(state.gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ ...payload, pin: state.gasPin || '' })
+  });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || 'ดำเนินการไม่สำเร็จ');
+  return data;
+}
+
+async function apiLogin(username, password) {
+  if (isSheetsConnected()) {
+    const data = await postToGas({ action: 'login', username, password });
+    return data.user;
+  }
+
+  const users = readLocalUsers();
+  const uname = String(username || '').trim().toLowerCase();
+  const found = users.find(u => u.username.toLowerCase() === uname);
+  if (!found) throw new Error('ไม่พบชื่อผู้ใช้นี้ในระบบ');
+  if (found.password !== password) throw new Error('รหัสผ่านไม่ถูกต้อง');
+  return {
+    username: found.username,
+    fullName: found.fullName,
+    department: found.department,
+    role: found.role
+  };
+}
+
+async function apiChangePassword({ username, currentPassword, newPassword }) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      await postToGas({ action: 'changePassword', username, currentPassword, newPassword });
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const users = readLocalUsers();
+  const idx = users.findIndex(u => u.username.toLowerCase() === String(username).toLowerCase());
+  if (idx === -1) throw new Error('ไม่พบผู้ใช้งาน');
+  if (users[idx].password !== currentPassword) {
+    throw new Error('รหัสผ่านปัจจุบันไม่ถูกต้อง');
+  }
+  users[idx].password = newPassword;
+  writeLocalUsers(users);
+}
+
+async function fetchBootstrap() {
+  setGlobalError('');
+  if (!isSheetsConnected()) {
+    const local = readLocalStore();
+    state.items = local.items;
+    state.transactions = local.transactions;
+    state.users = readLocalUsers().map(({ password, ...rest }) => rest);
+    state.categories = [...DEFAULT_CATEGORIES];
+    state.departments = [...DEFAULT_DEPARTMENTS];
+    state.lastSync = new Date().toISOString();
+    renderAll();
+    if (state.activeView === 'reports') loadReportForRange();
+    return;
+  }
+
+  setLoading(true);
+  try {
+    const url = new URL(state.gasUrl);
+    url.searchParams.set('action', 'getBootstrap');
+    if (state.gasPin) url.searchParams.set('pin', state.gasPin);
+
+    const res = await fetch(url.toString(), { method: 'GET' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || 'ไม่สามารถดึงข้อมูลจาก Google Sheets ได้');
+
+    state.items = data.items || [];
+    state.transactions = data.transactions || [];
+    state.users = data.users || [];
+    if (Array.isArray(data.categories) && data.categories.length) state.categories = data.categories;
+    if (Array.isArray(data.departments) && data.departments.length) state.departments = data.departments;
+    state.lastSync = data.serverTime || new Date().toISOString();
+    renderAll();
+    if (state.activeView === 'reports') loadReportForRange();
+  } catch (err) {
+    setGlobalError('เชื่อมต่อ Google Sheets ไม่สำเร็จ: ' + err.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function apiUpsertUser(payload) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'upsertUser', ...payload });
+      state.users = data.users || [];
+      renderUsersView();
+      renderSummary();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const users = readLocalUsers();
+  const uname = payload.username.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,32}$/.test(uname)) {
+    throw new Error('ชื่อผู้ใช้ต้องเป็นภาษาอังกฤษ ตัวเลข หรือ . _ - (3-32 ตัวอักษร)');
+  }
+  if (users.some(u => u.username.toLowerCase() === uname)) {
+    throw new Error('ชื่อผู้ใช้ ' + uname + ' มีอยู่ในระบบแล้ว');
+  }
+  if ((payload.password || '').length < 4) {
+    throw new Error('รหัสผ่านต้องมีอย่างน้อย 4 ตัวอักษร');
+  }
+  users.push({
+    username: uname,
+    password: payload.password,
+    fullName: payload.fullName.trim(),
+    department: payload.department,
+    role: payload.role === 'ADMIN' ? 'ADMIN' : 'STAFF',
+    createdAt: new Date().toISOString()
+  });
+  writeLocalUsers(users);
+  state.users = users.map(({ password, ...rest }) => rest);
+  renderUsersView();
+  renderSummary();
+}
+
+async function apiDeleteUser(username) {
+  if (state.currentUser && state.currentUser.username.toLowerCase() === username.toLowerCase()) {
+    throw new Error('ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้');
+  }
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'deleteUser', username });
+      state.users = data.users || [];
+      renderUsersView();
+      renderSummary();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const users = readLocalUsers();
+  const target = users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  if (!target) throw new Error('ไม่พบผู้ใช้งาน');
+  const adminCount = users.filter(u => u.role === 'ADMIN').length;
+  if (target.role === 'ADMIN' && adminCount <= 1) {
+    throw new Error('ไม่สามารถลบผู้ดูแลระบบคนสุดท้ายได้');
+  }
+  const next = users.filter(u => u.username.toLowerCase() !== username.toLowerCase());
+  writeLocalUsers(next);
+  state.users = next.map(({ password, ...rest }) => rest);
+  renderUsersView();
+  renderSummary();
+}
+
+async function apiUpsertItem(payload) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'upsertItem', ...payload });
+      state.items = data.items || [];
+      state.transactions = data.transactions || [];
+      state.lastSync = data.serverTime || new Date().toISOString();
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const isEdit = Boolean(payload.isEdit);
+  let sku = (payload.sku || '').trim().toUpperCase();
+  if (!isEdit && !sku) sku = generateLocalSku();
+
+  if (isEdit) {
+    const idx = state.items.findIndex(i => i.sku === payload.originalSku);
+    if (idx === -1) throw new Error('ไม่พบสินค้าที่ต้องการแก้ไข');
+    state.items[idx] = {
+      ...state.items[idx],
+      sku,
+      name: payload.name,
+      category: payload.category,
+      unit: payload.unit,
+      minStock: Number(payload.minStock || 0),
+      location: payload.location,
+      note: payload.note,
+      updatedAt: now
+    };
+  } else {
+    if (state.items.some(i => i.sku.toUpperCase() === sku)) {
+      throw new Error('รหัสบาร์โค้ด ' + sku + ' มีอยู่ในระบบแล้ว');
+    }
+    const initQty = Math.max(0, Number(payload.qty || 0));
+    state.items.push({
+      sku,
+      name: payload.name,
+      category: payload.category,
+      unit: payload.unit,
+      qty: initQty,
+      minStock: Number(payload.minStock || 0),
+      location: payload.location,
+      note: payload.note,
+      updatedAt: now
+    });
+    if (initQty > 0) {
+      state.transactions.unshift({
+        txId: 'TX-' + Date.now(),
+        timestamp: now,
+        type: 'IN',
+        sku,
+        itemName: payload.name,
+        qtyChange: initQty,
+        qtyAfter: initQty,
+        actor: payload.actor || 'ผู้ดูแลคลัง',
+        department: 'คลังกลาง',
+        refNo: 'INIT',
+        note: 'เปิดยอดสินค้าใหม่',
+        signature: ''
+      });
+    }
+  }
+  writeLocalStore(state.items, state.transactions);
+  renderAll();
+}
+
+async function apiDeleteItem(sku) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'deleteItem', sku });
+      state.items = data.items || [];
+      state.transactions = data.transactions || [];
+      state.lastSync = data.serverTime || new Date().toISOString();
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  state.items = state.items.filter(i => i.sku !== sku);
+  state.slip = state.slip.filter(s => s.sku !== sku);
+  writeLocalStore(state.items, state.transactions);
+  renderAll();
+}
+
+async function apiRecordTransaction(payload) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'recordTransaction', ...payload });
+      state.items = data.items || [];
+      state.transactions = data.transactions || [];
+      state.lastSync = data.serverTime || new Date().toISOString();
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const updates = [];
+  for (const line of payload.lines) {
+    const item = state.items.find(i => i.sku === line.sku);
+    if (!item) throw new Error('ไม่พบสินค้า: ' + line.sku);
+    const val = Number(line.qty);
+    if (isNaN(val) || (payload.type !== 'ADJUST' && val <= 0) || (payload.type === 'ADJUST' && val < 0)) {
+      throw new Error('จำนวนไม่ถูกต้องสำหรับ ' + item.name);
+    }
+    let change = 0;
+    let after = item.qty;
+    if (payload.type === 'IN') {
+      change = val;
+      after = item.qty + val;
+    } else if (payload.type === 'OUT') {
+      if (val > item.qty) {
+        throw new Error(`สต็อกไม่พอสำหรับ ${item.name} (คงเหลือ ${item.qty}, ต้องการเบิก ${val})`);
+      }
+      change = -val;
+      after = item.qty - val;
+    } else {
+      change = val - item.qty;
+      after = val;
+    }
+    updates.push({ item, change, after });
+  }
+
+  const now = new Date().toISOString();
+  const base = Date.now();
+  updates.forEach((u, idx) => {
+    u.item.qty = u.after;
+    u.item.updatedAt = now;
+    state.transactions.unshift({
+      txId: 'TX-' + (base + idx),
+      timestamp: now,
+      type: payload.type,
+      sku: u.item.sku,
+      itemName: u.item.name,
+      qtyChange: u.change,
+      qtyAfter: u.after,
+      actor: payload.actor,
+      department: payload.department,
+      refNo: payload.refNo,
+      note: payload.note,
+      signature: payload.type === 'OUT' ? (payload.signature || '') : ''
+    });
+  });
+
+  writeLocalStore(state.items, state.transactions);
+  renderAll();
+}
+
+// ---------- Signature Pad ----------
+function initSignaturePad() {
+  sigCanvas = $('signatureCanvas');
+  if (!sigCanvas) return;
+  sigCtx = sigCanvas.getContext('2d');
+  sigCtx.lineWidth = 2.4;
+  sigCtx.lineCap = 'round';
+  sigCtx.lineJoin = 'round';
+  sigCtx.strokeStyle = '#181A18';
+
+  const getPoint = (e) => {
+    const rect = sigCanvas.getBoundingClientRect();
+    const scaleX = sigCanvas.width / rect.width;
+    const scaleY = sigCanvas.height / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY
+    };
+  };
+
+  sigCanvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    sigCanvas.setPointerCapture(e.pointerId);
+    sigDrawing = true;
+    const pt = getPoint(e);
+    sigCtx.beginPath();
+    sigCtx.moveTo(pt.x, pt.y);
+    sigCtx.lineTo(pt.x + 0.1, pt.y + 0.1);
+    sigCtx.stroke();
+    sigHasInk = true;
+    $('signatureStatus').textContent = 'เซ็นลายเซ็นเรียบร้อยแล้ว (กดล้างลายเซ็นหากต้องการเซ็นใหม่)';
+  });
+
+  sigCanvas.addEventListener('pointermove', (e) => {
+    if (!sigDrawing) return;
+    e.preventDefault();
+    const pt = getPoint(e);
+    sigCtx.lineTo(pt.x, pt.y);
+    sigCtx.stroke();
+  });
+
+  const endDraw = () => {
+    if (!sigDrawing) return;
+    sigDrawing = false;
+    sigCtx.closePath();
+  };
+
+  sigCanvas.addEventListener('pointerup', endDraw);
+  sigCanvas.addEventListener('pointercancel', endDraw);
+  sigCanvas.addEventListener('pointerleave', endDraw);
+}
+
+function clearSignaturePad() {
+  if (!sigCtx || !sigCanvas) return;
+  sigCtx.clearRect(0, 0, sigCanvas.width, sigCanvas.height);
+  sigHasInk = false;
+  $('signatureStatus').textContent = 'ใช้นิ้วหรือเมาส์เซ็นชื่อลงในกรอบด้านบนก่อนกดยืนยันเบิกออก';
+}
+
+function exportSignatureDataUrl() {
+  if (!sigHasInk || !sigCanvas) return '';
+  const tmp = document.createElement('canvas');
+  tmp.width = 360;
+  tmp.height = 104;
+  const tctx = tmp.getContext('2d');
+  tctx.fillStyle = '#FFFFFF';
+  tctx.fillRect(0, 0, tmp.width, tmp.height);
+  tctx.drawImage(sigCanvas, 0, 0, tmp.width, tmp.height);
+  return tmp.toDataURL('image/png');
+}
+
+// ---------- Date-Range Summary Reports ----------
+function setReportPreset(preset) {
+  const now = new Date();
+  let start = '';
+  let end = toInputDate(now);
+
+  if (preset === 'today') {
+    start = end;
+  } else if (preset === '7d') {
+    const d = new Date(now);
+    d.setDate(d.getDate() - 6);
+    start = toInputDate(d);
+  } else if (preset === 'month') {
+    start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-01`;
+  } else if (preset === 'all') {
+    start = '';
+    end = '';
+  }
+
+  $('reportStartDate').value = start;
+  $('reportEndDate').value = end;
+  loadReportForRange();
+}
+
+async function loadReportForRange() {
+  const startDate = $('reportStartDate').value;
+  const endDate = $('reportEndDate').value;
+  state.reportRange = { startDate, endDate };
+
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const url = new URL(state.gasUrl);
+      url.searchParams.set('action', 'getReport');
+      if (startDate) url.searchParams.set('startDate', startDate);
+      if (endDate) url.searchParams.set('endDate', endDate);
+      if (state.gasPin) url.searchParams.set('pin', state.gasPin);
+      const res = await fetch(url.toString());
+      const data = await res.json();
+      if (!data.ok) throw new Error(data.error || 'ดึงข้อมูลสรุปไม่สำเร็จ');
+      state.reportTx = data.transactions || [];
+    } catch (err) {
+      showToast('ดึงข้อมูลสรุปไม่สำเร็จ: ' + err.message, true);
+      state.reportTx = [];
+    } finally {
+      setLoading(false);
+    }
+  } else {
+    const startMs = startDate ? new Date(startDate + 'T00:00:00').getTime() : 0;
+    const endMs = endDate ? new Date(endDate + 'T23:59:59.999').getTime() : Number.MAX_SAFE_INTEGER;
+    state.reportTx = state.transactions.filter(tx => {
+      const t = new Date(tx.timestamp).getTime();
+      return !isNaN(t) && t >= startMs && t <= endMs;
+    });
+  }
+
+  renderReportView();
+}
+
+function renderReportView() {
+  const list = state.reportTx;
+  const { startDate, endDate } = state.reportRange;
+
+  $('repRangeLabel').textContent = (startDate || endDate)
+    ? `ช่วงวันที่: ${startDate || 'เริ่มต้น'} ถึง ${endDate || 'ปัจจุบัน'}`
+    : 'ช่วงวันที่: ข้อมูลทั้งหมดในระบบ';
+
+  let totalIn = 0;
+  let totalOut = 0;
+  const deptMap = {};
+  const itemMap = {};
+
+  for (const tx of list) {
+    if (tx.type === 'IN') {
+      totalIn += Math.abs(Number(tx.qtyChange || 0));
+    } else if (tx.type === 'OUT') {
+      const qty = Math.abs(Number(tx.qtyChange || 0));
+      totalOut += qty;
+      const dept = tx.department || 'ไม่ระบุแผนก';
+      deptMap[dept] = (deptMap[dept] || 0) + qty;
+      const key = tx.sku + '||' + tx.itemName;
+      itemMap[key] = (itemMap[key] || 0) + qty;
+    }
+  }
+
+  const deptEntries = Object.entries(deptMap).sort((a, b) => b[1] - a[1]);
+  const itemEntries = Object.entries(itemMap).sort((a, b) => b[1] - a[1]);
+
+  $('repTotalTx').textContent = list.length.toLocaleString('th-TH');
+  $('repTotalIn').textContent = totalIn.toLocaleString('th-TH');
+  $('repTotalOut').textContent = totalOut.toLocaleString('th-TH');
+  $('repDeptCount').textContent = deptEntries.length.toLocaleString('th-TH');
+
+  const deptBox = $('repDeptBreakdown');
+  if (deptEntries.length === 0) {
+    deptBox.innerHTML = `<div class="state-box"><h3>ไม่มีข้อมูลการเบิกออกในช่วงวันที่เลือก</h3><p>ลองขยายช่วงวันที่หรือทำรายการเบิกออกก่อนครับ</p></div>`;
+  } else {
+    const maxDept = deptEntries[0][1] || 1;
+    deptBox.innerHTML = `<ul class="bar-list">${deptEntries.map(([dept, qty]) => {
+      const pct = Math.max(4, Math.round((qty / maxDept) * 100));
+      return `
+        <li class="bar-row">
+          <div class="bar-row-head">
+            <strong>${escapeHtml(dept)}</strong>
+            <span class="mono">${qty.toLocaleString('th-TH')} หน่วย</span>
+          </div>
+          <div class="bar-track" aria-hidden="true">
+            <div class="bar-fill is-out" style="width:${pct}%"></div>
+          </div>
+        </li>
+      `;
+    }).join('')}</ul>`;
+  }
+
+  const topBox = $('repTopItems');
+  if (itemEntries.length === 0) {
+    topBox.innerHTML = `<div class="state-box"><h3>ยังไม่มีสถิติสินค้าถูกเบิก</h3><p>เมื่อมีการเบิกสินค้าในช่วงเวลานี้ อันดับจะแสดงที่นี่</p></div>`;
+  } else {
+    const maxItem = itemEntries[0][1] || 1;
+    topBox.innerHTML = `<ul class="bar-list">${itemEntries.slice(0, 8).map(([key, qty]) => {
+      const [sku, name] = key.split('||');
+      const pct = Math.max(4, Math.round((qty / maxItem) * 100));
+      return `
+        <li class="bar-row">
+          <div class="bar-row-head">
+            <span><span class="mono lookup-meta">${escapeHtml(sku)}</span> <strong>${escapeHtml(name)}</strong></span>
+            <span class="mono">${qty.toLocaleString('th-TH')} หน่วย</span>
+          </div>
+          <div class="bar-track" aria-hidden="true">
+            <div class="bar-fill" style="width:${pct}%"></div>
+          </div>
+        </li>
+      `;
+    }).join('')}</ul>`;
+  }
+}
+
+// ---------- Rendering ----------
+function renderAuthState() {
+  const loggedIn = Boolean(state.currentUser);
+  $('loginScreen').hidden = loggedIn;
+  $('appShell').hidden = !loggedIn;
+  $('mobileBottomNav').hidden = !loggedIn;
+
+  if (!loggedIn) return;
+
+  const u = state.currentUser;
+  const isAdmin = u.role === 'ADMIN';
+  $('adminNavGroup').hidden = !isAdmin;
+  $('changePwdBtn').hidden = !isAdmin;
+  const connBtn = $('connStatusBtn');
+  connBtn.disabled = !isAdmin;
+  connBtn.title = isAdmin ? 'ตั้งค่าการเชื่อมต่อ Google Sheets (Admin)' : 'สถานะการเชื่อมต่อระบบ';
+  $('sidebarUserName').textContent = u.fullName || u.username;
+  $('sidebarUserRole').textContent = (isAdmin ? 'ผู้ดูแลระบบ' : 'พนักงาน') + (u.department ? ' | ' + u.department : '');
+  $('sidebarUserInitials').textContent = (u.username || 'US').slice(0, 2).toUpperCase();
+
+  if (!$('txActor').value) {
+    $('txActor').value = u.fullName || u.username;
+  }
+}
+
+function renderConnectionStatus() {
+  const pill = $('connStatusBtn');
+  const txt = $('connStatusText');
+  const footerSync = $('lastSyncLabel');
+
+  if (isSheetsConnected()) {
+    pill.dataset.mode = 'sheets';
+    txt.textContent = 'เชื่อมต่อ Google Sheets';
+    footerSync.textContent = 'ซิงค์ล่าสุด: ' + (state.lastSync ? formatDateTime(state.lastSync) : '-');
+  } else {
+    pill.dataset.mode = 'local';
+    txt.textContent = 'โหมดทดลอง (Local)';
+    const isAdmin = state.currentUser && state.currentUser.role === 'ADMIN';
+    footerSync.textContent = isAdmin
+      ? 'โหมดทดลองในเบราว์เซอร์ (แอดมินคลิกปุ่มด้านบนเพื่อเชื่อม Google Sheets)'
+      : 'โหมดทดลองในเบราว์เซอร์';
+  }
+}
+
+function renderSummary() {
+  const totalSkus = state.items.length;
+  const totalUnits = state.items.reduce((acc, i) => acc + Number(i.qty || 0), 0);
+  const lowItems = state.items.filter(i => Number(i.qty) <= Number(i.minStock));
+  const todayTx = state.transactions.filter(t => isSameLocalDay(t.timestamp)).length;
+
+  $('statTotalSkus').textContent = totalSkus.toLocaleString('th-TH');
+  $('statTotalUnits').textContent = totalUnits.toLocaleString('th-TH');
+  $('statLowCount').textContent = lowItems.length.toLocaleString('th-TH');
+  $('statTodayTx').textContent = todayTx.toLocaleString('th-TH');
+
+  $('statLowCard').classList.toggle('is-alert', lowItems.length > 0);
+  $('navItemsCount').textContent = totalSkus;
+  $('navUsersCount').textContent = state.users.length;
+  const navLow = $('navLowCount');
+  navLow.textContent = lowItems.length;
+  navLow.classList.toggle('has-alert', lowItems.length > 0);
+
+  const mobLow = $('mobileLowCount');
+  mobLow.textContent = lowItems.length;
+  mobLow.hidden = lowItems.length === 0;
+}
+
+function renderSelectOptions() {
+  const deptOpts = state.departments
+    .map(d => `<option value="${escapeHtml(d)}">${escapeHtml(d)}</option>`)
+    .join('');
+
+  const deptSelect = $('txDepartment');
+  const savedDept = (state.currentUser && state.currentUser.department) || localStorage.getItem(STORAGE_KEYS.lastDept) || '';
+  const currentDept = deptSelect.value || savedDept;
+  deptSelect.innerHTML = deptOpts;
+  if (currentDept && state.departments.includes(currentDept)) {
+    deptSelect.value = currentDept;
+  }
+
+  $('newUserDepartment').innerHTML = deptOpts;
+
+  const catFilter = $('itemCategoryFilter');
+  const currentFilter = catFilter.value;
+  catFilter.innerHTML = '<option value="">ทุกหมวดหมู่</option>' +
+    state.categories.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+  catFilter.value = currentFilter;
+
+  const itemCat = $('itemCategory');
+  const currentItemCat = itemCat.value;
+  itemCat.innerHTML = state.categories
+    .map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
+    .join('');
+  if (currentItemCat && state.categories.includes(currentItemCat)) {
+    itemCat.value = currentItemCat;
+  }
+}
+
+function renderDashboardPanels() {
+  const lowItems = state.items.filter(i => Number(i.qty) <= Number(i.minStock));
+  const lowList = $('dashLowList');
+  if (state.items.length === 0) {
+    lowList.innerHTML = `
+      <li class="state-box">
+        <h3>คลังสินค้ายังว่างอยู่</h3>
+        <p>เริ่มเพิ่มสินค้าพร้อมสแกนบาร์โค้ด หรือเติมข้อมูลตัวอย่างเพื่อทดลองใช้งาน</p>
+        <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+          <button type="button" class="btn btn-primary" data-action="open-add-item">เพิ่มสินค้าใหม่</button>
+          ${!isSheetsConnected() ? '<button type="button" class="btn" data-action="seed-sample">เติมตัวอย่าง 3 รายการ</button>' : ''}
+        </div>
+      </li>
+    `;
+  } else if (lowItems.length === 0) {
+    lowList.innerHTML = `<li class="field-hint">สต็อกทุกรายการอยู่ในระดับปกติ</li>`;
+  } else {
+    lowList.innerHTML = lowItems.slice(0, 6).map(item => `
+      <li class="alert-row">
+        <div>
+          <strong>${escapeHtml(item.name)}</strong>
+          <div class="lookup-meta mono">${escapeHtml(item.sku)} | เหลือ ${item.qty}/${item.minStock} ${escapeHtml(item.unit)}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้า</button>
+      </li>
+    `).join('');
+  }
+
+  const recentList = $('dashRecentList');
+  if (state.transactions.length === 0) {
+    recentList.innerHTML = `<li class="field-hint">ยังไม่มีประวัติการทำรายการ</li>`;
+  } else {
+    recentList.innerHTML = state.transactions.slice(0, 6).map(tx => {
+      const chipClass = tx.type === 'IN' ? 'chip-in' : tx.type === 'OUT' ? 'chip-out' : 'chip-adjust';
+      const typeText = tx.type === 'IN' ? 'รับเข้า' : tx.type === 'OUT' ? 'เบิกออก' : 'ปรับยอด';
+      const sign = tx.qtyChange > 0 ? '+' : '';
+      return `
+        <li class="mini-log-row">
+          <div>
+            <div><span class="chip ${chipClass}">${typeText}</span> <strong>${escapeHtml(tx.itemName)}</strong></div>
+            <div class="lookup-meta">${escapeHtml(tx.actor)} (${escapeHtml(tx.department || '-')}) | ${formatDateTime(tx.timestamp)}</div>
+          </div>
+          <span class="mono" style="font-weight:700;">${sign}${tx.qtyChange}</span>
+        </li>
+      `;
+    }).join('');
+  }
+}
+
+function renderSlip() {
+  const container = $('slipList');
+  if (state.slip.length === 0) {
+    container.innerHTML = `
+      <div class="state-box">
+        <h3>ยังไม่มีรายการในใบ${state.txMode === 'IN' ? 'รับเข้า' : state.txMode === 'OUT' ? 'เบิกออก' : 'ปรับยอด'}</h3>
+        <p>${state.items.length === 0
+          ? 'คลังสินค้ายังว่างอยู่ กดเพิ่มสินค้าใหม่แล้วสแกนบาร์โค้ดจากตัวสินค้าจริงได้เลย'
+          : 'สแกนบาร์โค้ดจากตัวสินค้า หรือพิมพ์ค้นหาสินค้าด้านบนเพื่อเพิ่มรายการ'}</p>
+        ${state.items.length === 0 ? `
+          <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
+            <button type="button" class="btn btn-primary" data-action="open-add-item">เพิ่มสินค้าใหม่</button>
+            ${!isSheetsConnected() ? '<button type="button" class="btn" data-action="seed-sample">เติมตัวอย่าง 3 รายการ</button>' : ''}
+          </div>
+        ` : ''}
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = state.slip.map((line) => {
+    const item = state.items.find(i => i.sku === line.sku);
+    if (!item) return '';
+    const maxAttr = state.txMode === 'OUT' ? `max="${item.qty}"` : '';
+    const qtyLabel = state.txMode === 'ADJUST' ? 'ยอดจริงใหม่' : 'จำนวน';
+    return `
+      <div class="slip-row" data-sku="${escapeHtml(item.sku)}">
+        <div>
+          <span class="slip-item-name">${escapeHtml(item.name)}</span>
+          <span class="slip-item-sub mono">${escapeHtml(item.sku)}</span>
+          <span class="slip-item-sub"> | คงเหลือปัจจุบัน: <strong>${item.qty}</strong> ${escapeHtml(item.unit)}</span>
+        </div>
+        <div class="qty-stepper" aria-label="${qtyLabel}สำหรับ ${escapeHtml(item.name)}">
+          <button type="button" data-slip-dec="${escapeHtml(item.sku)}" aria-label="ลดจำนวน">-</button>
+          <input
+            type="number"
+            min="${state.txMode === 'ADJUST' ? 0 : 1}"
+            ${maxAttr}
+            value="${line.qty}"
+            data-slip-qty="${escapeHtml(item.sku)}"
+            aria-label="${qtyLabel}"
+          >
+          <button type="button" data-slip-inc="${escapeHtml(item.sku)}" aria-label="เพิ่มจำนวน">+</button>
+        </div>
+        <button type="button" class="btn btn-sm btn-danger" data-slip-remove="${escapeHtml(item.sku)}" aria-label="ลบ ${escapeHtml(item.name)} ออกจากรายการ">ลบ</button>
+      </div>
+    `;
+  }).join('');
+}
+
+function renderItemsView() {
+  const query = ($('itemSearchInput').value || '').trim().toLowerCase();
+  const cat = $('itemCategoryFilter').value;
+
+  const filtered = state.items.filter(item => {
+    if (cat && item.category !== cat) return false;
+    if (!query) return true;
+    return item.sku.toLowerCase().includes(query) ||
+      item.name.toLowerCase().includes(query) ||
+      (item.location || '').toLowerCase().includes(query);
+  });
+
+  const isEmpty = filtered.length === 0;
+  $('itemsEmptyState').hidden = !isEmpty;
+  $('itemsTableWrap').hidden = isEmpty;
+  $('itemsMobileCards').hidden = isEmpty;
+
+  if (isEmpty) return;
+
+  $('itemsTableBody').innerHTML = filtered.map(item => {
+    const isLow = Number(item.qty) <= Number(item.minStock);
+    return `
+      <tr>
+        <td class="mono" style="font-weight:700;">${escapeHtml(item.sku)}</td>
+        <td>
+          <strong>${escapeHtml(item.name)}</strong>
+          ${item.note ? `<div class="lookup-meta">${escapeHtml(item.note)}</div>` : ''}
+        </td>
+        <td>${escapeHtml(item.category || '-')}</td>
+        <td>${escapeHtml(item.location || '-')}</td>
+        <td class="num-col"><strong>${item.qty}</strong> ${escapeHtml(item.unit)}</td>
+        <td class="num-col">${item.minStock}</td>
+        <td><span class="chip ${isLow ? 'chip-low' : 'chip-ok'}">${isLow ? 'ใกล้หมด' : 'ปกติ'}</span></td>
+        <td>
+          <div class="row-actions">
+            <button type="button" class="btn btn-sm btn-out" data-quick-out="${escapeHtml(item.sku)}">เบิก</button>
+            <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับ</button>
+            <button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>
+            <button type="button" class="btn btn-sm btn-danger" data-delete-item="${escapeHtml(item.sku)}">ลบ</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  $('itemsMobileCards').innerHTML = filtered.map(item => {
+    const isLow = Number(item.qty) <= Number(item.minStock);
+    return `
+      <article class="item-card">
+        <div class="item-card-top">
+          <div>
+            <span class="mono lookup-meta">${escapeHtml(item.sku)}</span>
+            <h3 style="margin:2px 0 0; font-size:1rem;">${escapeHtml(item.name)}</h3>
+          </div>
+          <span class="chip ${isLow ? 'chip-low' : 'chip-ok'}">${isLow ? 'ใกล้หมด' : 'ปกติ'}</span>
+        </div>
+        <div class="item-card-meta">
+          <span>คงเหลือ: <strong class="mono">${item.qty}</strong> ${escapeHtml(item.unit)}</span>
+          <span>ขั้นต่ำ: <strong class="mono">${item.minStock}</strong></span>
+          <span>หมวด: ${escapeHtml(item.category || '-')}</span>
+          <span>เก็บ: ${escapeHtml(item.location || '-')}</span>
+        </div>
+        <div class="item-card-actions">
+          <button type="button" class="btn btn-sm btn-out" data-quick-out="${escapeHtml(item.sku)}">เบิกออก</button>
+          <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้า</button>
+          <button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>
+          <button type="button" class="btn btn-sm btn-danger" data-delete-item="${escapeHtml(item.sku)}">ลบ</button>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+function renderHistoryView() {
+  const query = ($('historySearchInput').value || '').trim().toLowerCase();
+  const typeFilter = $('historyTypeFilter').value;
+
+  const filtered = state.transactions.filter(tx => {
+    if (typeFilter && tx.type !== typeFilter) return false;
+    if (!query) return true;
+    return tx.sku.toLowerCase().includes(query) ||
+      tx.itemName.toLowerCase().includes(query) ||
+      (tx.actor || '').toLowerCase().includes(query) ||
+      (tx.department || '').toLowerCase().includes(query) ||
+      (tx.refNo || '').toLowerCase().includes(query);
+  });
+
+  const isEmpty = filtered.length === 0;
+  $('historyEmptyState').hidden = !isEmpty;
+  $('historyTableWrap').hidden = isEmpty;
+  $('historyMobileCards').hidden = isEmpty;
+
+  if (isEmpty) return;
+
+  const mapType = (t) => t === 'IN' ? ['chip-in', 'รับเข้า'] : t === 'OUT' ? ['chip-out', 'เบิกออก'] : ['chip-adjust', 'ปรับยอด'];
+
+  $('historyTableBody').innerHTML = filtered.map(tx => {
+    const [cls, label] = mapType(tx.type);
+    const sign = tx.qtyChange > 0 ? '+' : '';
+    const sigBtn = tx.signature
+      ? `<button type="button" class="btn btn-sm" data-view-sig="${escapeHtml(tx.txId)}">ดูลายเซ็น</button>`
+      : '';
+    return `
+      <tr>
+        <td style="white-space:nowrap;">${formatDateTime(tx.timestamp)}</td>
+        <td><span class="chip ${cls}">${label}</span></td>
+        <td>
+          <strong>${escapeHtml(tx.itemName)}</strong>
+          <div class="lookup-meta mono">${escapeHtml(tx.sku)}</div>
+        </td>
+        <td class="num-col"><strong>${sign}${tx.qtyChange}</strong></td>
+        <td class="num-col">${tx.qtyAfter}</td>
+        <td>
+          <div>${escapeHtml(tx.actor || '-')}</div>
+          <div class="lookup-meta">${escapeHtml(tx.department || '-')}</div>
+        </td>
+        <td>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            ${sigBtn}
+            <span>${tx.refNo ? `<span class="mono">${escapeHtml(tx.refNo)}</span> ` : ''}${escapeHtml(tx.note || '')}</span>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  $('historyMobileCards').innerHTML = filtered.map(tx => {
+    const [cls, label] = mapType(tx.type);
+    const sign = tx.qtyChange > 0 ? '+' : '';
+    const sigBtn = tx.signature
+      ? `<button type="button" class="btn btn-sm" data-view-sig="${escapeHtml(tx.txId)}">ดูลายเซ็น</button>`
+      : '';
+    return `
+      <article class="item-card">
+        <div class="item-card-top">
+          <div>
+            <span class="chip ${cls}">${label}</span>
+            <h3 style="margin:6px 0 0; font-size:0.98rem;">${escapeHtml(tx.itemName)}</h3>
+          </div>
+          <strong class="mono" style="font-size:1.1rem;">${sign}${tx.qtyChange}</strong>
+        </div>
+        <div class="item-card-meta">
+          <span>${formatDateTime(tx.timestamp)}</span>
+          <span>คงเหลือหลังทำ: <strong class="mono">${tx.qtyAfter}</strong></span>
+          <span>ผู้ทำ: ${escapeHtml(tx.actor || '-')} (${escapeHtml(tx.department || '-')})</span>
+          ${tx.note ? `<span>หมายเหตุ: ${escapeHtml(tx.note)}</span>` : ''}
+        </div>
+        ${sigBtn ? `<div>${sigBtn}</div>` : ''}
+      </article>
+    `;
+  }).join('');
+}
+
+function renderAlertsView() {
+  const lowItems = state.items.filter(i => Number(i.qty) <= Number(i.minStock));
+  const box = $('alertsContainer');
+  if (lowItems.length === 0) {
+    box.innerHTML = `
+      <div class="state-box">
+        <h3>ไม่มีสินค้าใกล้หมดสต็อก</h3>
+        <p>สินค้าทุกรายการในคลังมียอดคงเหลือสูงกว่าจุดสั่งซื้อขั้นต่ำ</p>
+      </div>
+    `;
+    return;
+  }
+
+  box.innerHTML = `
+    <ul class="alert-list">
+      ${lowItems.map(item => {
+        const deficit = Math.max(0, Number(item.minStock) - Number(item.qty));
+        return `
+          <li class="alert-row">
+            <div>
+              <strong>${escapeHtml(item.name)}</strong>
+              <div class="lookup-meta">
+                <span class="mono">${escapeHtml(item.sku)}</span> | คงเหลือ <strong>${item.qty}</strong> ${escapeHtml(item.unit)} (ขั้นต่ำ ${item.minStock}, ควรเติมอย่างน้อย ${Math.max(1, deficit)} ${escapeHtml(item.unit)})
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้าทันที</button>
+          </li>
+        `;
+      }).join('')}
+    </ul>
+  `;
+}
+
+function renderUsersView() {
+  const q = ($('userSearchInput').value || '').trim().toLowerCase();
+  const filtered = state.users.filter(u => {
+    if (!q) return true;
+    return u.username.toLowerCase().includes(q) ||
+      (u.fullName || '').toLowerCase().includes(q) ||
+      (u.department || '').toLowerCase().includes(q);
+  });
+
+  const isEmpty = filtered.length === 0;
+  $('usersEmptyState').hidden = !isEmpty;
+  $('usersTableWrap').hidden = isEmpty;
+  $('usersMobileCards').hidden = isEmpty;
+
+  if (isEmpty) return;
+
+  const curUser = state.currentUser ? state.currentUser.username.toLowerCase() : '';
+
+  $('usersTableBody').innerHTML = filtered.map(u => {
+    const isSelf = u.username.toLowerCase() === curUser;
+    const isAdmin = u.role === 'ADMIN';
+    return `
+      <tr>
+        <td class="mono" style="font-weight:700;">${escapeHtml(u.username)}</td>
+        <td><strong>${escapeHtml(u.fullName)}</strong></td>
+        <td>${escapeHtml(u.department || '-')}</td>
+        <td><span class="chip ${isAdmin ? 'chip-admin' : 'chip-staff'}">${isAdmin ? 'ผู้ดูแลระบบ (Admin)' : 'พนักงาน (Staff)'}</span></td>
+        <td class="num-col">
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            data-delete-user="${escapeHtml(u.username)}"
+            ${isSelf ? 'disabled title="ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้"' : ''}
+          >${isSelf ? 'บัญชีปัจจุบัน' : 'ลบผู้ใช้'}</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+
+  $('usersMobileCards').innerHTML = filtered.map(u => {
+    const isSelf = u.username.toLowerCase() === curUser;
+    const isAdmin = u.role === 'ADMIN';
+    return `
+      <article class="item-card">
+        <div class="item-card-top">
+          <div>
+            <span class="mono lookup-meta">${escapeHtml(u.username)}</span>
+            <h3 style="margin:2px 0 0; font-size:1rem;">${escapeHtml(u.fullName)}</h3>
+          </div>
+          <span class="chip ${isAdmin ? 'chip-admin' : 'chip-staff'}">${isAdmin ? 'Admin' : 'Staff'}</span>
+        </div>
+        <div class="item-card-meta">
+          <span>แผนก: ${escapeHtml(u.department || '-')}</span>
+        </div>
+        <div>
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            data-delete-user="${escapeHtml(u.username)}"
+            ${isSelf ? 'disabled' : ''}
+          >${isSelf ? 'บัญชีปัจจุบัน' : 'ลบผู้ใช้'}</button>
+        </div>
+      </article>
+    `;
+  }).join('');
+}
+
+function renderAll() {
+  renderConnectionStatus();
+  renderSummary();
+  renderSelectOptions();
+  renderDashboardPanels();
+  renderSlip();
+  renderItemsView();
+  renderHistoryView();
+  renderAlertsView();
+  renderUsersView();
+}
+
+// ---------- Navigation & Sidebar Drawer ----------
+function closeMobileDrawer(returnFocus = false) {
+  const sidebar = $('appSidebar');
+  const backdrop = $('sidebarBackdrop');
+  const trigger = $('mobileMenuBtn');
+  if (sidebar.classList.contains('is-open')) {
+    sidebar.classList.remove('is-open');
+    backdrop.classList.remove('is-open');
+    trigger.setAttribute('aria-expanded', 'false');
+    if (returnFocus) trigger.focus();
+  }
+}
+
+function switchView(viewName) {
+  if ((viewName === 'reports' || viewName === 'users') && (!state.currentUser || state.currentUser.role !== 'ADMIN')) {
+    showToast('เมนูนี้สำหรับผู้ดูแลระบบเท่านั้น', true);
+    return;
+  }
+
+  state.activeView = viewName;
+  $('activePageHeading').textContent = VIEW_TITLES[viewName] || 'คลังอุปกรณ์สำนักงาน';
+
+  document.querySelectorAll('.view-panel').forEach(panel => {
+    panel.hidden = panel.id !== 'view-' + viewName;
+  });
+  document.querySelectorAll('[data-view]').forEach(btn => {
+    btn.setAttribute('aria-selected', String(btn.dataset.view === viewName));
+  });
+
+  closeMobileDrawer(false);
+
+  if (viewName === 'reports') {
+    if (!$('reportStartDate').value && !$('reportEndDate').value) {
+      setReportPreset('month');
+    } else {
+      loadReportForRange();
+    }
+  }
+}
+
+function setTxMode(mode) {
+  state.txMode = mode;
+  document.querySelectorAll('.mode-btn').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(btn.dataset.mode === mode));
+  });
+  const submitBtn = $('submitTxBtn');
+  submitBtn.classList.remove('btn-out', 'btn-primary');
+  if (mode === 'OUT') {
+    submitBtn.textContent = 'ยืนยันเบิกออก';
+    submitBtn.classList.add('btn-out');
+    $('signatureSection').hidden = false;
+  } else if (mode === 'IN') {
+    submitBtn.textContent = 'ยืนยันรับเข้า';
+    submitBtn.classList.add('btn-primary');
+    $('signatureSection').hidden = true;
+  } else {
+    submitBtn.textContent = 'ยืนยันปรับยอด';
+    submitBtn.classList.add('btn-primary');
+    $('signatureSection').hidden = true;
+  }
+  renderSlip();
+}
+
+function addItemToSlip(sku, increment = 1) {
+  const normalized = String(sku || '').trim().toUpperCase();
+  const item = state.items.find(i => i.sku.toUpperCase() === normalized);
+  if (!item) {
+    showToast('ไม่พบรหัสบาร์โค้ด ' + normalized + ' ในคลัง (เพิ่มสินค้าใหม่ก่อนใช้งาน)', true);
+    return false;
+  }
+
+  const existing = state.slip.find(s => s.sku === item.sku);
+  if (existing) {
+    if (state.txMode === 'ADJUST') {
+      showToast('มี ' + item.name + ' อยู่ในรายการแล้ว');
+    } else {
+      existing.qty += increment;
+      showToast(`เพิ่ม ${item.name} เป็น ${existing.qty} ${item.unit}`);
+    }
+  } else {
+    const defaultQty = state.txMode === 'ADJUST' ? item.qty : Math.max(1, increment);
+    state.slip.push({ sku: item.sku, qty: defaultQty });
+    showToast(`เพิ่ม ${item.name} ลงรายการแล้ว`);
+  }
+
+  renderSlip();
+  return true;
+}
+
+// ---------- Barcode Scanner (1D Product Barcodes + QR) ----------
+async function openScannerDialog(target = 'counter') {
+  scannerTarget = target;
+  const dialog = $('scannerDialog');
+  $('scannerDialogTitle').textContent = target === 'itemForm'
+    ? 'สแกนบาร์โค้ดเพื่อเพิ่มสินค้าใหม่'
+    : 'สแกนบาร์โค้ดสินค้า';
+  $('scannerStatus').textContent = 'กำลังโหลดตัวสแกนและขอสิทธิ์เปิดกล้อง...';
+  $('qrReader').innerHTML = '<span>กำลังเตรียมกล้อง...</span>';
+  dialog.showModal();
+
+  try {
+    await loadScriptOnce('https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js');
+    if (!window.Html5Qrcode) throw new Error('โหลดตัวสแกนไม่สำเร็จ');
+
+    const F = window.Html5QrcodeSupportedFormats;
+    const formatsToSupport = F ? [
+      F.EAN_13,
+      F.EAN_8,
+      F.UPC_A,
+      F.UPC_E,
+      F.CODE_128,
+      F.CODE_39,
+      F.ITF,
+      F.QR_CODE
+    ] : undefined;
+
+    html5QrInstance = new window.Html5Qrcode('qrReader', formatsToSupport ? { formatsToSupport } : undefined);
+    await html5QrInstance.start(
+      { facingMode: 'environment' },
+      { fps: 12, qrbox: { width: 280, height: 120 } },
+      (decodedText) => handleScannedCode(decodedText),
+      () => {}
+    );
+    $('scannerStatus').textContent = 'กล้องพร้อมใช้งาน นำบาร์โค้ดบนตัวสินค้ามาจ่อในกรอบแนวนอน';
+  } catch (err) {
+    $('qrReader').innerHTML = '<span style="padding:16px; text-align:center;">ไม่สามารถเปิดกล้องได้ในอุปกรณ์นี้ ใช้ช่องกรอกเลขบาร์โค้ดด้านล่างแทนได้ครับ</span>';
+    $('scannerStatus').textContent = 'รายละเอียด: ' + err.message;
+  }
+}
+
+async function stopScanner() {
+  if (html5QrInstance) {
+    try {
+      await html5QrInstance.stop();
+      await html5QrInstance.clear();
+    } catch (_) {}
+    html5QrInstance = null;
+  }
+}
+
+function handleScannedCode(rawText) {
+  const code = String(rawText || '').trim();
+  if (!code) return;
+
+  if (scannerTarget === 'itemForm') {
+    $('itemSku').value = code;
+    const exists = state.items.find(i => i.sku.toUpperCase() === code.toUpperCase());
+    stopScanner();
+    $('scannerDialog').close();
+    if (exists && $('itemIsEdit').value !== 'true') {
+      showToast(`บาร์โค้ด ${code} มีอยู่แล้ว (${exists.name})`, true);
+    } else {
+      showToast('อ่านบาร์โค้ด ' + code + ' เรียบร้อยแล้ว');
+      $('itemName').focus();
+    }
+    return;
+  }
+
+  if (addItemToSlip(code, 1)) {
+    stopScanner();
+    $('scannerDialog').close();
+  }
+}
+
+function openSignaturePreview(txId) {
+  const tx = state.transactions.find(t => t.txId === txId) || state.reportTx.find(t => t.txId === txId);
+  if (!tx || !tx.signature) return;
+
+  $('sigMetaInfo').innerHTML = `
+    <strong>${escapeHtml(tx.itemName)}</strong> (<span class="mono">${escapeHtml(tx.sku)}</span>)<br>
+    จำนวนเบิก: <strong class="mono">${Math.abs(tx.qtyChange)}</strong> | ผู้เบิก: <strong>${escapeHtml(tx.actor)}</strong> (${escapeHtml(tx.department || '-')})<br>
+    เวลา: ${formatDateTime(tx.timestamp)}
+  `;
+  $('sigPreviewImg').src = tx.signature;
+  $('signatureDialog').showModal();
+}
+
+function openItemDialog(skuToEdit = null) {
+  const form = $('itemForm');
+  form.reset();
+  renderSelectOptions();
+
+  if (skuToEdit) {
+    const item = state.items.find(i => i.sku === skuToEdit);
+    if (!item) return;
+    $('itemDialogTitle').textContent = 'แก้ไขข้อมูลสินค้า';
+    $('itemIsEdit').value = 'true';
+    $('itemOriginalSku').value = item.sku;
+    $('itemSku').value = item.sku;
+    $('itemName').value = item.name;
+    $('itemCategory').value = item.category || state.categories[0];
+    $('itemUnit').value = item.unit || 'ชิ้น';
+    $('itemMinStock').value = item.minStock;
+    $('itemLocation').value = item.location || '';
+    $('itemNote').value = item.note || '';
+    $('itemQtyWrap').hidden = true;
+  } else {
+    $('itemDialogTitle').textContent = 'เพิ่มสินค้าใหม่';
+    $('itemIsEdit').value = 'false';
+    $('itemOriginalSku').value = '';
+    $('itemQtyWrap').hidden = false;
+    $('itemQty').value = 0;
+    $('itemMinStock').value = 5;
+  }
+
+  $('itemDialog').showModal();
+  $('itemSku').focus();
+}
+
+function exportCsvList(list, filenamePrefix) {
+  if (!list || list.length === 0) {
+    showToast('ยังไม่มีรายการสำหรับส่งออก', true);
+    return;
+  }
+  const headers = ['รหัสรายการ', 'วัน-เวลา', 'ประเภท', 'รหัสบาร์โค้ด/SKU', 'ชื่อสินค้า', 'จำนวนเปลี่ยนแปลง', 'คงเหลือหลังทำ', 'ผู้ทำรายการ', 'แผนก', 'เลขที่เอกสาร', 'หมายเหตุ', 'มีลายเซ็น'];
+  const esc = (v) => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const rows = list.map(t => [
+    t.txId, formatDateTime(t.timestamp), t.type, t.sku, t.itemName,
+    t.qtyChange, t.qtyAfter, t.actor, t.department, t.refNo, t.note, t.signature ? 'เซ็นแล้ว' : '-'
+  ].map(esc).join(','));
+
+  const csv = '\uFEFF' + [headers.map(esc).join(','), ...rows].join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${filenamePrefix}-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+  showToast('ดาวน์โหลดไฟล์ CSV (Excel) เรียบร้อยแล้ว');
+}
+
+// ---------- Theme ----------
+function applyTheme(theme) {
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem(STORAGE_KEYS.theme, theme);
+  const icon = $('themeIcon');
+  if (!icon) return;
+  if (theme === 'dark') {
+    icon.innerHTML = '<circle cx="10" cy="10" r="4"></circle><path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.3 4.3l1.4 1.4M14.3 14.3l1.4 1.4M15.7 4.3l-1.4 1.4M5.7 14.3l-1.4 1.4"></path>';
+  } else {
+    icon.innerHTML = '<path d="M16.5 12.2A7 7 0 0 1 7.8 3.5a7 7 0 1 0 8.7 8.7Z"></path>';
+  }
+}
+
+function initTheme() {
+  const saved = localStorage.getItem(STORAGE_KEYS.theme);
+  if (saved === 'dark' || saved === 'light') {
+    applyTheme(saved);
+  } else {
+    applyTheme('light');
+  }
+}
+
+// ---------- Event Bindings ----------
+function bindEvents() {
+  // Login & Logout
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errBox = $('loginError');
+    errBox.hidden = true;
+    const username = $('loginUsername').value.trim();
+    const password = $('loginPassword').value;
+    if (!username || !password) {
+      errBox.textContent = 'กรุณากรอกชื่อผู้ใช้และรหัสผ่าน';
+      errBox.hidden = false;
+      return;
+    }
+
+    const btn = $('loginSubmitBtn');
+    btn.disabled = true;
+    btn.textContent = 'กำลังตรวจสอบ...';
+    try {
+      const user = await apiLogin(username, password);
+      state.currentUser = user;
+      sessionStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(user));
+      $('loginPassword').value = '';
+      renderAuthState();
+      switchView('dashboard');
+      await fetchBootstrap();
+      showToast('ยินดีต้อนรับคุณ ' + user.fullName);
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.hidden = false;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'เข้าสู่ระบบ';
+    }
+  });
+
+  $('logoutBtn').addEventListener('click', () => {
+    state.currentUser = null;
+    state.slip = [];
+    sessionStorage.removeItem(STORAGE_KEYS.sessionUser);
+    clearSignaturePad();
+    closeMobileDrawer(false);
+    renderAuthState();
+    $('loginUsername').focus();
+    showToast('ออกจากระบบเรียบร้อยแล้ว');
+  });
+
+  $('changePwdBtn').addEventListener('click', () => {
+    if (!state.currentUser || state.currentUser.role !== 'ADMIN') return;
+    $('passwordForm').reset();
+    closeMobileDrawer(false);
+    $('passwordDialog').showModal();
+    $('curPwdInput').focus();
+  });
+
+  $('passwordForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.currentUser || state.currentUser.role !== 'ADMIN') return;
+    const currentPassword = $('curPwdInput').value;
+    const newPassword = $('newPwdInput').value;
+    const confirmPassword = $('confirmPwdInput').value;
+
+    if (newPassword.length < 4) {
+      showToast('รหัสผ่านใหม่ต้องมีอย่างน้อย 4 ตัวอักษร', true);
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      showToast('รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน', true);
+      return;
+    }
+
+    try {
+      await apiChangePassword({
+        username: state.currentUser.username,
+        currentPassword,
+        newPassword
+      });
+      $('passwordDialog').close();
+      showToast('เปลี่ยนรหัสผ่านเรียบร้อยแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Login screen theme toggle
+  $('loginThemeBtn').addEventListener('click', () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+  });
+
+  // Dashboard quick-action shortcuts
+  $('dashGoOutBtn').addEventListener('click', () => {
+    switchView('counter');
+    setTxMode('OUT');
+    $('quickScanInput').focus();
+  });
+
+  $('dashGoInBtn').addEventListener('click', () => {
+    switchView('counter');
+    setTxMode('IN');
+    $('quickScanInput').focus();
+  });
+
+  $('dashAddItemBtn').addEventListener('click', () => openItemDialog(null));
+
+  // Sidebar collapse & mobile drawer
+  $('sidebarCollapseBtn').addEventListener('click', () => {
+    const shell = $('appShell');
+    const collapsed = shell.classList.toggle('is-collapsed');
+    $('sidebarCollapseBtn').setAttribute('aria-expanded', String(!collapsed));
+  });
+
+  $('mobileMenuBtn').addEventListener('click', () => {
+    const sidebar = $('appSidebar');
+    const backdrop = $('sidebarBackdrop');
+    const isOpen = sidebar.classList.toggle('is-open');
+    backdrop.classList.toggle('is-open', isOpen);
+    $('mobileMenuBtn').setAttribute('aria-expanded', String(isOpen));
+  });
+
+  $('sidebarBackdrop').addEventListener('click', () => closeMobileDrawer(true));
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeMobileDrawer(true);
+  });
+
+  // Navigation tabs (sidebar + mobile bottom nav + dashboard jump buttons)
+  document.querySelectorAll('[data-view]').forEach(btn => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+
+  // Theme & Sync
+  $('themeToggleBtn').addEventListener('click', () => {
+    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    applyTheme(next);
+  });
+
+  $('syncBtn').addEventListener('click', fetchBootstrap);
+  $('retrySyncBtn').addEventListener('click', fetchBootstrap);
+
+  // Settings dialog (Admin only)
+  $('connStatusBtn').addEventListener('click', () => {
+    if (!state.currentUser || state.currentUser.role !== 'ADMIN') return;
+    $('gasUrlInput').value = state.gasUrl || '';
+    $('gasPinInput').value = state.gasPin || '';
+    $('connTestResult').textContent = '';
+    $('settingsDialog').showModal();
+  });
+
+  $('testConnBtn').addEventListener('click', async () => {
+    const urlStr = $('gasUrlInput').value.trim();
+    const pinStr = $('gasPinInput').value.trim();
+    const out = $('connTestResult');
+    if (!urlStr) {
+      out.textContent = 'ยังไม่ได้กรอก URL (จะทำงานในโหมดทดลอง Local)';
+      return;
+    }
+    out.textContent = 'กำลังทดสอบการเชื่อมต่อ...';
+    try {
+      const u = new URL(urlStr);
+      u.searchParams.set('action', 'ping');
+      if (pinStr) u.searchParams.set('pin', pinStr);
+      const res = await fetch(u.toString());
+      const data = await res.json();
+      if (data.ok) {
+        out.textContent = 'เชื่อมต่อสำเร็จ! ชื่อไฟล์ Google Sheets: ' + data.spreadsheet;
+      } else {
+        out.textContent = 'ไม่สำเร็จ: ' + (data.error || 'ไม่ทราบสาเหตุ');
+      }
+    } catch (err) {
+      out.textContent = 'เชื่อมต่อไม่สำเร็จ: ' + err.message;
+    }
+  });
+
+  $('settingsForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (!state.currentUser || state.currentUser.role !== 'ADMIN') return;
+    state.gasUrl = $('gasUrlInput').value.trim();
+    state.gasPin = $('gasPinInput').value.trim();
+    localStorage.setItem(STORAGE_KEYS.gasUrl, state.gasUrl);
+    localStorage.setItem(STORAGE_KEYS.gasPin, state.gasPin);
+    $('settingsDialog').close();
+    if (state.currentUser) await fetchBootstrap();
+    showToast(isSheetsConnected() ? 'เชื่อมต่อ Google Sheets แล้ว' : 'สลับกลับเป็นโหมดทดลอง (Local)');
+  });
+
+  // Close dialogs
+  document.querySelectorAll('[data-close-dialog]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const id = btn.dataset.closeDialog;
+      if (id === 'scannerDialog') stopScanner();
+      $(id).close();
+    });
+  });
+
+  $('scannerDialog').addEventListener('close', stopScanner);
+
+  // Mode buttons & Signature clear
+  document.querySelectorAll('.mode-btn').forEach(btn => {
+    btn.addEventListener('click', () => setTxMode(btn.dataset.mode));
+  });
+
+  $('clearSignatureBtn').addEventListener('click', clearSignaturePad);
+
+  // Quick scan & autocomplete lookup
+  const scanInput = $('quickScanInput');
+  const lookupBox = $('lookupResults');
+
+  scanInput.addEventListener('input', () => {
+    const q = scanInput.value.trim().toLowerCase();
+    if (!q) {
+      lookupBox.hidden = true;
+      return;
+    }
+    const matches = state.items.filter(i =>
+      i.sku.toLowerCase().includes(q) || i.name.toLowerCase().includes(q)
+    ).slice(0, 6);
+
+    if (matches.length === 0) {
+      lookupBox.innerHTML = `<div class="lookup-item"><span>ไม่พบสินค้าที่ตรงกับ "${escapeHtml(q)}"</span></div>`;
+    } else {
+      lookupBox.innerHTML = matches.map(i => `
+        <button type="button" class="lookup-item" data-pick-sku="${escapeHtml(i.sku)}">
+          <div>
+            <strong>${escapeHtml(i.name)}</strong>
+            <div class="lookup-meta mono">${escapeHtml(i.sku)} | ${escapeHtml(i.location || '-')}</div>
+          </div>
+          <span class="mono"><strong>${i.qty}</strong> ${escapeHtml(i.unit)}</span>
+        </button>
+      `).join('');
+    }
+    lookupBox.hidden = false;
+  });
+
+  scanInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const q = scanInput.value.trim();
+      if (!q) return;
+      const exact = state.items.find(i => i.sku.toUpperCase() === q.toUpperCase());
+      const first = exact || state.items.find(i =>
+        i.sku.toLowerCase().includes(q.toLowerCase()) || i.name.toLowerCase().includes(q.toLowerCase())
+      );
+      if (first) {
+        addItemToSlip(first.sku, 1);
+        scanInput.value = '';
+        lookupBox.hidden = true;
+      } else {
+        showToast('ไม่พบสินค้า: ' + q, true);
+      }
+    } else if (e.key === 'Escape') {
+      lookupBox.hidden = true;
+    }
+  });
+
+  lookupBox.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pick-sku]');
+    if (!btn) return;
+    addItemToSlip(btn.dataset.pickSku, 1);
+    scanInput.value = '';
+    lookupBox.hidden = true;
+    scanInput.focus();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.scan-input-wrap')) {
+      lookupBox.hidden = true;
+    }
+  });
+
+  // Barcode scanner triggers (Counter + Add Item modal)
+  $('openScannerBtn').addEventListener('click', () => openScannerDialog('counter'));
+  $('scanItemBarcodeBtn').addEventListener('click', () => openScannerDialog('itemForm'));
+  $('manualQrApplyBtn').addEventListener('click', () => {
+    const val = $('manualQrInput').value.trim();
+    if (!val) return;
+    handleScannedCode(val);
+    $('manualQrInput').value = '';
+  });
+
+  // Slip actions
+  $('slipList').addEventListener('click', (e) => {
+    const dec = e.target.closest('[data-slip-dec]');
+    if (dec) {
+      const line = state.slip.find(s => s.sku === dec.dataset.slipDec);
+      if (line) {
+        line.qty = Math.max(state.txMode === 'ADJUST' ? 0 : 1, line.qty - 1);
+        renderSlip();
+      }
+      return;
+    }
+    const inc = e.target.closest('[data-slip-inc]');
+    if (inc) {
+      const line = state.slip.find(s => s.sku === inc.dataset.slipInc);
+      const item = state.items.find(i => i.sku === inc.dataset.slipInc);
+      if (line && item) {
+        if (state.txMode === 'OUT' && line.qty >= item.qty) {
+          showToast('เบิกได้สูงสุดตามยอดคงเหลือ (' + item.qty + ')', true);
+        } else {
+          line.qty += 1;
+          renderSlip();
+        }
+      }
+      return;
+    }
+    const rem = e.target.closest('[data-slip-remove]');
+    if (rem) {
+      state.slip = state.slip.filter(s => s.sku !== rem.dataset.slipRemove);
+      renderSlip();
+    }
+  });
+
+  $('slipList').addEventListener('change', (e) => {
+    const input = e.target.closest('[data-slip-qty]');
+    if (!input) return;
+    const line = state.slip.find(s => s.sku === input.dataset.slipQty);
+    if (line) {
+      line.qty = Math.max(state.txMode === 'ADJUST' ? 0 : 1, Number(input.value || 0));
+    }
+  });
+
+  $('clearSlipBtn').addEventListener('click', () => {
+    state.slip = [];
+    clearSignaturePad();
+    renderSlip();
+  });
+
+  // Transaction Submit
+  $('txForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (state.slip.length === 0) {
+      showToast('กรุณาเพิ่มสินค้าอย่างน้อย 1 รายการก่อนบันทึก', true);
+      return;
+    }
+    const actor = $('txActor').value.trim();
+    if (!actor) {
+      showToast('กรุณาระบุชื่อผู้เบิกหรือผู้รับเข้า', true);
+      $('txActor').focus();
+      return;
+    }
+    if (state.txMode === 'OUT' && !sigHasInk) {
+      showToast('กรุณาให้พนักงานเซ็นลายเซ็นในช่องด้านล่างก่อนยืนยันเบิกออก', true);
+      $('signatureCanvas').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+
+    const department = $('txDepartment').value;
+    const refNo = $('txRefNo').value.trim();
+    const note = $('txNote').value.trim();
+    const signature = state.txMode === 'OUT' ? exportSignatureDataUrl() : '';
+
+    localStorage.setItem(STORAGE_KEYS.lastActor, actor);
+    localStorage.setItem(STORAGE_KEYS.lastDept, department);
+
+    try {
+      await apiRecordTransaction({
+        type: state.txMode,
+        lines: state.slip,
+        actor,
+        department,
+        refNo,
+        note,
+        signature
+      });
+      state.slip = [];
+      $('txRefNo').value = '';
+      $('txNote').value = '';
+      clearSignaturePad();
+      renderSlip();
+      const label = state.txMode === 'OUT' ? 'เบิกออก' : state.txMode === 'IN' ? 'รับเข้า' : 'ปรับยอด';
+      showToast('บันทึกการ' + label + 'เรียบร้อยแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Items CRUD
+  $('addItemBtn').addEventListener('click', () => openItemDialog(null));
+  $('emptyAddItemBtn').addEventListener('click', () => openItemDialog(null));
+
+  $('itemForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+      isEdit: $('itemIsEdit').value === 'true',
+      originalSku: $('itemOriginalSku').value,
+      sku: $('itemSku').value.trim(),
+      name: $('itemName').value.trim(),
+      category: $('itemCategory').value,
+      unit: $('itemUnit').value.trim() || 'ชิ้น',
+      qty: Number($('itemQty').value || 0),
+      minStock: Number($('itemMinStock').value || 0),
+      location: $('itemLocation').value.trim(),
+      note: $('itemNote').value.trim(),
+      actor: (state.currentUser && state.currentUser.fullName) || $('txActor').value.trim() || 'ผู้ดูแลคลัง'
+    };
+    if (!payload.name) {
+      showToast('กรุณาระบุชื่อสินค้า', true);
+      return;
+    }
+    try {
+      await apiUpsertItem(payload);
+      $('itemDialog').close();
+      showToast(payload.isEdit ? 'อัปเดตข้อมูลสินค้าแล้ว' : 'เพิ่มสินค้าใหม่เข้าคลังแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Admin: Reports Date Range
+  $('reportFilterForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    loadReportForRange();
+  });
+
+  document.querySelectorAll('[data-range-preset]').forEach(btn => {
+    btn.addEventListener('click', () => setReportPreset(btn.dataset.rangePreset));
+  });
+
+  $('exportReportCsvBtn').addEventListener('click', () => {
+    exportCsvList(state.reportTx, 'office-inventory-report');
+  });
+
+  // Admin: Users CRUD
+  $('addUserBtn').addEventListener('click', () => {
+    $('userForm').reset();
+    renderSelectOptions();
+    $('userDialog').showModal();
+    $('newUsername').focus();
+  });
+
+  $('userForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await apiUpsertUser({
+        username: $('newUsername').value.trim(),
+        password: $('newUserPassword').value,
+        fullName: $('newUserFullName').value.trim(),
+        department: $('newUserDepartment').value,
+        role: $('newUserRole').value
+      });
+      $('userDialog').close();
+      showToast('เพิ่มผู้ใช้งานใหม่เรียบร้อยแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  // Filters & Export
+  $('itemSearchInput').addEventListener('input', renderItemsView);
+  $('itemCategoryFilter').addEventListener('change', renderItemsView);
+  $('historySearchInput').addEventListener('input', renderHistoryView);
+  $('historyTypeFilter').addEventListener('change', renderHistoryView);
+  $('userSearchInput').addEventListener('input', renderUsersView);
+  $('exportCsvBtn').addEventListener('click', () => exportCsvList(state.transactions, 'office-inventory-history'));
+
+  // Delegated actions across Dashboard, Counter, Items, Alerts, History, Users
+  document.body.addEventListener('click', async (e) => {
+    if (e.target.closest('[data-action="open-add-item"]')) {
+      openItemDialog(null);
+      return;
+    }
+    if (e.target.closest('[data-action="seed-sample"]')) {
+      seedSampleLocalData();
+      return;
+    }
+    const qOut = e.target.closest('[data-quick-out]');
+    if (qOut) {
+      switchView('counter');
+      setTxMode('OUT');
+      addItemToSlip(qOut.dataset.quickOut, 1);
+      return;
+    }
+    const qIn = e.target.closest('[data-quick-in]');
+    if (qIn) {
+      switchView('counter');
+      setTxMode('IN');
+      addItemToSlip(qIn.dataset.quickIn, 1);
+      return;
+    }
+    const sigBtn = e.target.closest('[data-view-sig]');
+    if (sigBtn) {
+      openSignaturePreview(sigBtn.dataset.viewSig);
+      return;
+    }
+    const editBtn = e.target.closest('[data-edit-item]');
+    if (editBtn) {
+      openItemDialog(editBtn.dataset.editItem);
+      return;
+    }
+    const delBtn = e.target.closest('[data-delete-item]');
+    if (delBtn) {
+      const sku = delBtn.dataset.deleteItem;
+      const item = state.items.find(i => i.sku === sku);
+      if (item && window.confirm(`ยืนยันลบสินค้า "${item.name}" (${sku}) ออกจากคลัง?`)) {
+        try {
+          await apiDeleteItem(sku);
+          showToast('ลบสินค้า ' + sku + ' แล้ว');
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }
+      return;
+    }
+    const delUser = e.target.closest('[data-delete-user]');
+    if (delUser) {
+      const uname = delUser.dataset.deleteUser;
+      if (window.confirm(`ยืนยันลบผู้ใช้งาน "${uname}" ออกจากระบบ?`)) {
+        try {
+          await apiDeleteUser(uname);
+          showToast('ลบผู้ใช้งาน ' + uname + ' แล้ว');
+        } catch (err) {
+          showToast(err.message, true);
+        }
+      }
+    }
+  });
+}
+
+// ---------- Init ----------
+async function init() {
+  initTheme();
+  initSignaturePad();
+  bindEvents();
+
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEYS.sessionUser);
+    if (raw) {
+      state.currentUser = JSON.parse(raw);
+    }
+  } catch (_) {}
+
+  renderAuthState();
+
+  if (state.currentUser) {
+    switchView('dashboard');
+    await fetchBootstrap();
+  }
+}
+
+init();
