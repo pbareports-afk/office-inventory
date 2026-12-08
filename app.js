@@ -1,6 +1,6 @@
 // Optional: paste your deployed Google Apps Script Web App URL here before pushing to GitHub Pages
 // so every staff member connects automatically without typing the URL.
-const DEFAULT_GAS_URL = '';
+const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbzp4RrE2dFh1O-QsMaHo_A8N1a2SXX22aFS699M7kTgmM8kkee8giZx_1xSEetysqYl/exec';
 
 const STORAGE_KEYS = {
   gasUrl: 'office_inv_gas_url',
