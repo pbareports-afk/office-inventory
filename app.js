@@ -41,6 +41,8 @@ const DEFAULT_DEPARTMENTS = [
   'ผู้บริหาร'
 ];
 
+const PAGE_SIZE = 10;
+
 const state = {
   currentUser: null,
   items: [],
@@ -53,6 +55,8 @@ const state = {
   activeView: 'dashboard',
   txMode: 'OUT', // OUT | IN | ADJUST
   slip: [],
+  itemsPage: 1,
+  historyPage: 1,
   gasUrl: localStorage.getItem(STORAGE_KEYS.gasUrl) || DEFAULT_GAS_URL,
   gasPin: localStorage.getItem(STORAGE_KEYS.gasPin) || '',
   loading: false,
@@ -993,6 +997,43 @@ function renderSlip() {
   }).join('');
 }
 
+function renderPagination(containerId, totalItems, currentPage, target) {
+  const nav = $(containerId);
+  if (!nav) return;
+  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
+  if (totalItems <= PAGE_SIZE) {
+    nav.hidden = true;
+    nav.innerHTML = '';
+    return;
+  }
+
+  const startIdx = (currentPage - 1) * PAGE_SIZE + 1;
+  const endIdx = Math.min(totalItems, currentPage * PAGE_SIZE);
+
+  // Build compact page button list (first, last, current +/- 1)
+  const pages = [];
+  for (let p = 1; p <= totalPages; p++) {
+    if (p === 1 || p === totalPages || Math.abs(p - currentPage) <= 1) {
+      pages.push(p);
+    } else if (pages[pages.length - 1] !== '...') {
+      pages.push('...');
+    }
+  }
+
+  nav.hidden = false;
+  nav.innerHTML = `
+    <span class="pagination-info">แสดง ${startIdx}-${endIdx} จาก ${totalItems.toLocaleString('th-TH')} รายการ (หน้า ${currentPage}/${totalPages})</span>
+    <div class="pagination-controls">
+      <button type="button" class="page-btn" data-page-target="${target}" data-page="${currentPage - 1}" ${currentPage <= 1 ? 'disabled' : ''}>ก่อนหน้า</button>
+      ${pages.map(p => p === '...'
+        ? `<span class="pagination-info" style="padding:0 4px;">...</span>`
+        : `<button type="button" class="page-btn mono" data-page-target="${target}" data-page="${p}" ${p === currentPage ? 'aria-current="page"' : ''}>${p}</button>`
+      ).join('')}
+      <button type="button" class="page-btn" data-page-target="${target}" data-page="${currentPage + 1}" ${currentPage >= totalPages ? 'disabled' : ''}>ถัดไป</button>
+    </div>
+  `;
+}
+
 function renderItemsView() {
   const query = ($('itemSearchInput').value || '').trim().toLowerCase();
   const cat = $('itemCategoryFilter').value;
@@ -1010,9 +1051,17 @@ function renderItemsView() {
   $('itemsTableWrap').hidden = isEmpty;
   $('itemsMobileCards').hidden = isEmpty;
 
-  if (isEmpty) return;
+  if (isEmpty) {
+    $('itemsPagination').hidden = true;
+    return;
+  }
 
-  $('itemsTableBody').innerHTML = filtered.map(item => {
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  if (state.itemsPage > totalPages) state.itemsPage = totalPages;
+  if (state.itemsPage < 1) state.itemsPage = 1;
+  const pageSlice = filtered.slice((state.itemsPage - 1) * PAGE_SIZE, state.itemsPage * PAGE_SIZE);
+
+  $('itemsTableBody').innerHTML = pageSlice.map(item => {
     const isLow = Number(item.qty) <= Number(item.minStock);
     return `
       <tr>
@@ -1038,7 +1087,7 @@ function renderItemsView() {
     `;
   }).join('');
 
-  $('itemsMobileCards').innerHTML = filtered.map(item => {
+  $('itemsMobileCards').innerHTML = pageSlice.map(item => {
     const isLow = Number(item.qty) <= Number(item.minStock);
     return `
       <article class="item-card">
@@ -1064,6 +1113,8 @@ function renderItemsView() {
       </article>
     `;
   }).join('');
+
+  renderPagination('itemsPagination', filtered.length, state.itemsPage, 'items');
 }
 
 function renderHistoryView() {
@@ -1085,11 +1136,19 @@ function renderHistoryView() {
   $('historyTableWrap').hidden = isEmpty;
   $('historyMobileCards').hidden = isEmpty;
 
-  if (isEmpty) return;
+  if (isEmpty) {
+    $('historyPagination').hidden = true;
+    return;
+  }
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+  if (state.historyPage > totalPages) state.historyPage = totalPages;
+  if (state.historyPage < 1) state.historyPage = 1;
+  const pageSlice = filtered.slice((state.historyPage - 1) * PAGE_SIZE, state.historyPage * PAGE_SIZE);
 
   const mapType = (t) => t === 'IN' ? ['chip-in', 'รับเข้า'] : t === 'OUT' ? ['chip-out', 'เบิกออก'] : ['chip-adjust', 'ปรับยอด'];
 
-  $('historyTableBody').innerHTML = filtered.map(tx => {
+  $('historyTableBody').innerHTML = pageSlice.map(tx => {
     const [cls, label] = mapType(tx.type);
     const sign = tx.qtyChange > 0 ? '+' : '';
     const sigBtn = tx.signature
@@ -1119,7 +1178,7 @@ function renderHistoryView() {
     `;
   }).join('');
 
-  $('historyMobileCards').innerHTML = filtered.map(tx => {
+  $('historyMobileCards').innerHTML = pageSlice.map(tx => {
     const [cls, label] = mapType(tx.type);
     const sign = tx.qtyChange > 0 ? '+' : '';
     const sigBtn = tx.signature
@@ -1144,6 +1203,8 @@ function renderHistoryView() {
       </article>
     `;
   }).join('');
+
+  renderPagination('historyPagination', filtered.length, state.historyPage, 'history');
 }
 
 function renderAlertsView() {
@@ -1962,15 +2023,42 @@ function bindEvents() {
   });
 
   // Filters & Export
-  $('itemSearchInput').addEventListener('input', renderItemsView);
-  $('itemCategoryFilter').addEventListener('change', renderItemsView);
-  $('historySearchInput').addEventListener('input', renderHistoryView);
-  $('historyTypeFilter').addEventListener('change', renderHistoryView);
+  $('itemSearchInput').addEventListener('input', () => {
+    state.itemsPage = 1;
+    renderItemsView();
+  });
+  $('itemCategoryFilter').addEventListener('change', () => {
+    state.itemsPage = 1;
+    renderItemsView();
+  });
+  $('historySearchInput').addEventListener('input', () => {
+    state.historyPage = 1;
+    renderHistoryView();
+  });
+  $('historyTypeFilter').addEventListener('change', () => {
+    state.historyPage = 1;
+    renderHistoryView();
+  });
   $('userSearchInput').addEventListener('input', renderUsersView);
   $('exportCsvBtn').addEventListener('click', () => exportCsvList(state.transactions, 'office-inventory-history'));
 
   // Delegated actions across Dashboard, Counter, Items, Alerts, History, Users
   document.body.addEventListener('click', async (e) => {
+    const pageBtn = e.target.closest('[data-page-target]');
+    if (pageBtn && !pageBtn.disabled) {
+      const target = pageBtn.dataset.pageTarget;
+      const nextPage = Number(pageBtn.dataset.page);
+      if (target === 'items') {
+        state.itemsPage = nextPage;
+        renderItemsView();
+        $('view-items').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (target === 'history') {
+        state.historyPage = nextPage;
+        renderHistoryView();
+        $('view-history').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      return;
+    }
     if (e.target.closest('[data-action="open-add-item"]')) {
       openItemDialog(null);
       return;
