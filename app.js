@@ -29,6 +29,7 @@ const DEFAULT_CATEGORIES = [
   'หมึกพิมพ์และโทนเนอร์',
   'แฟ้มและอุปกรณ์จัดเก็บ',
   'อุปกรณ์ไอทีและสายไฟ',
+  'ยา',
   'ของใช้สำนักงานทั่วไป'
 ];
 
@@ -353,7 +354,9 @@ async function fetchBootstrap() {
     state.items = data.items || [];
     state.transactions = data.transactions || [];
     state.users = data.users || [];
-    if (Array.isArray(data.categories) && data.categories.length) state.categories = data.categories;
+    if (Array.isArray(data.categories) && data.categories.length) {
+      state.categories = Array.from(new Set([...data.categories, ...DEFAULT_CATEGORIES]));
+    }
     if (Array.isArray(data.departments) && data.departments.length) state.departments = data.departments;
     state.lastSync = data.serverTime || new Date().toISOString();
     renderAll();
