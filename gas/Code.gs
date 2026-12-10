@@ -15,6 +15,8 @@ const SHEET_ITEMS = 'Items';
 const SHEET_TX = 'Transactions';
 const SHEET_USERS = 'Users';
 const SHEET_SETTINGS = 'Settings';
+const SHEET_TOOLS = 'Tools';
+const SHEET_TOOL_LOGS = 'ToolLogs';
 
 // Optional shared passphrase. Leave empty '' if no PIN is required.
 const API_PIN = '';
@@ -119,7 +121,30 @@ function setupSheets() {
     settingsSheet.getRange('A1:B1').setFontWeight('bold').setBackground('#ECE8DF');
   }
 
-  return { itemsSheet, txSheet, usersSheet, settingsSheet };
+  let toolsSheet = ss.getSheetByName(SHEET_TOOLS);
+  if (!toolsSheet) {
+    toolsSheet = ss.insertSheet(SHEET_TOOLS);
+    toolsSheet.appendRow([
+      'tool_id', 'name', 'category', 'serial_no', 'location',
+      'status', 'borrower', 'borrower_dept', 'borrowed_at', 'due_date',
+      'note', 'photo', 'updated_at', 'active'
+    ]);
+    toolsSheet.setFrozenRows(1);
+    toolsSheet.getRange('A1:N1').setFontWeight('bold').setBackground('#ECE8DF');
+  }
+
+  let toolLogsSheet = ss.getSheetByName(SHEET_TOOL_LOGS);
+  if (!toolLogsSheet) {
+    toolLogsSheet = ss.insertSheet(SHEET_TOOL_LOGS);
+    toolLogsSheet.appendRow([
+      'log_id', 'timestamp', 'action', 'tool_id', 'tool_name',
+      'actor', 'department', 'due_date', 'note'
+    ]);
+    toolLogsSheet.setFrozenRows(1);
+    toolLogsSheet.getRange('A1:I1').setFontWeight('bold').setBackground('#ECE8DF');
+  }
+
+  return { itemsSheet, txSheet, usersSheet, settingsSheet, toolsSheet, toolLogsSheet };
 }
 
 function jsonResponse_(payload) {
@@ -198,6 +223,18 @@ function doPost(e) {
     }
     if (action === 'recordTransaction') {
       return jsonResponse_(recordTransaction_(body));
+    }
+    if (action === 'upsertTool') {
+      return jsonResponse_(upsertTool_(body));
+    }
+    if (action === 'deleteTool') {
+      return jsonResponse_(deleteTool_(body));
+    }
+    if (action === 'borrowTool') {
+      return jsonResponse_(borrowTool_(body));
+    }
+    if (action === 'returnTool') {
+      return jsonResponse_(returnTool_(body));
     }
 
     return jsonResponse_({ ok: false, error: 'ไม่รู้จัก action: ' + action });
@@ -390,7 +427,7 @@ function parseTxRow_(row) {
 }
 
 function getBootstrapData_() {
-  const { itemsSheet, txSheet, usersSheet, settingsSheet } = setupSheets();
+  const { itemsSheet, txSheet, usersSheet, settingsSheet, toolsSheet, toolLogsSheet } = setupSheets();
 
   const itemValues = itemsSheet.getDataRange().getValues();
   const items = [];
@@ -437,15 +474,245 @@ function getBootstrapData_() {
     ? settingsMap.departments.split(',').map(s => s.trim()).filter(Boolean)
     : DEFAULT_DEPARTMENTS;
 
+  const tools = readToolsList_(toolsSheet);
+  const toolLogs = readToolLogsList_(toolLogsSheet);
+
   return {
     ok: true,
     items,
     transactions,
     users,
+    tools,
+    toolLogs,
     categories,
     departments,
     serverTime: new Date().toISOString()
   };
+}
+
+function readToolsList_(toolsSheet) {
+  const rows = toolsSheet.getDataRange().getValues();
+  const list = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r[0]) continue;
+    const active = r[13] === '' ? true : String(r[13]).toUpperCase() !== 'FALSE';
+    if (!active) continue;
+    list.push({
+      toolId: String(r[0]).trim(),
+      name: String(r[1] || '').trim(),
+      category: String(r[2] || '').trim(),
+      serialNo: String(r[3] || '').trim(),
+      location: String(r[4] || '').trim(),
+      status: String(r[5] || 'AVAILABLE').trim().toUpperCase(),
+      borrower: String(r[6] || '').trim(),
+      borrowerDept: String(r[7] || '').trim(),
+      borrowedAt: r[8] ? String(r[8]) : '',
+      dueDate: r[9] ? String(r[9]) : '',
+      note: String(r[10] || '').trim(),
+      photo: String(r[11] || ''),
+      updatedAt: r[12] ? String(r[12]) : ''
+    });
+  }
+  return list;
+}
+
+function readToolLogsList_(toolLogsSheet) {
+  const rows = toolLogsSheet.getDataRange().getValues();
+  const list = [];
+  const startRow = Math.max(1, rows.length - 200);
+  for (let i = rows.length - 1; i >= startRow; i--) {
+    const r = rows[i];
+    if (!r[0]) continue;
+    list.push({
+      logId: String(r[0]),
+      timestamp: String(r[1]),
+      action: String(r[2]),
+      toolId: String(r[3]),
+      toolName: String(r[4]),
+      actor: String(r[5] || ''),
+      department: String(r[6] || ''),
+      dueDate: String(r[7] || ''),
+      note: String(r[8] || '')
+    });
+  }
+  return list;
+}
+
+function generateNextToolId_(rows) {
+  let maxNum = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const id = String(rows[i][0] || '').trim();
+    const m = /^EQP-(\d+)$/i.exec(id);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  return 'EQP-' + String(maxNum + 1).padStart(3, '0');
+}
+
+function upsertTool_(body) {
+  const { toolsSheet, toolLogsSheet } = setupSheets();
+  const rows = toolsSheet.getDataRange().getValues();
+  const isEdit = Boolean(body.isEdit);
+  const originalToolId = String(body.originalToolId || body.toolId || '').trim().toUpperCase();
+  let toolId = String(body.toolId || '').trim().toUpperCase();
+
+  const name = String(body.name || '').trim();
+  const category = String(body.category || '').trim();
+  const serialNo = String(body.serialNo || '').trim();
+  const location = String(body.location || '').trim();
+  const note = String(body.note || '').trim();
+  const photo = String(body.photo || '');
+  const nowIso = new Date().toISOString();
+
+  if (!name) return { ok: false, error: 'กรุณาระบุชื่ออุปกรณ์หรือเครื่องมือ' };
+  if (photo.length > 48000) return { ok: false, error: 'ขนาดรูปภาพใหญ่เกินกำหนด กรุณาเลือกรูปใหม่' };
+  if (!isEdit && !toolId) toolId = generateNextToolId_(rows);
+
+  let targetRow = -1;
+  for (let i = 1; i < rows.length; i++) {
+    const rowId = String(rows[i][0] || '').trim().toUpperCase();
+    if (isEdit && rowId === originalToolId) {
+      targetRow = i + 1;
+      break;
+    }
+    if (!isEdit && rowId === toolId) {
+      const active = rows[i][13] === '' ? true : String(rows[i][13]).toUpperCase() !== 'FALSE';
+      if (active) return { ok: false, error: 'รหัสอุปกรณ์ ' + toolId + ' มีอยู่ในระบบแล้ว' };
+      targetRow = i + 1;
+      break;
+    }
+  }
+
+  if (targetRow > 0 && isEdit) {
+    const prev = rows[targetRow - 1];
+    toolsSheet.getRange(targetRow, 1, 1, 14).setValues([[
+      toolId, name, category, serialNo, location,
+      prev[5] || 'AVAILABLE', prev[6] || '', prev[7] || '', prev[8] || '', prev[9] || '',
+      note, photo, nowIso, true
+    ]]);
+  } else if (targetRow > 0) {
+    toolsSheet.getRange(targetRow, 1, 1, 14).setValues([[
+      toolId, name, category, serialNo, location,
+      'AVAILABLE', '', '', '', '',
+      note, photo, nowIso, true
+    ]]);
+  } else {
+    toolsSheet.appendRow([
+      toolId, name, category, serialNo, location,
+      'AVAILABLE', '', '', '', '',
+      note, photo, nowIso, true
+    ]);
+  }
+
+  return {
+    ok: true,
+    tools: readToolsList_(toolsSheet),
+    toolLogs: readToolLogsList_(toolLogsSheet),
+    serverTime: nowIso
+  };
+}
+
+function deleteTool_(body) {
+  const { toolsSheet, toolLogsSheet } = setupSheets();
+  const toolId = String(body.toolId || '').trim().toUpperCase();
+  const rows = toolsSheet.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    if (String(rows[i][0] || '').trim().toUpperCase() === toolId) {
+      const status = String(rows[i][5] || 'AVAILABLE').trim().toUpperCase();
+      if (status === 'BORROWED') {
+        return { ok: false, error: 'ไม่สามารถลบอุปกรณ์ที่กำลังถูกยืมอยู่ได้ กรุณารับคืนก่อน' };
+      }
+      toolsSheet.getRange(i + 1, 13, 1, 2).setValues([[new Date().toISOString(), false]]);
+      return {
+        ok: true,
+        tools: readToolsList_(toolsSheet),
+        toolLogs: readToolLogsList_(toolLogsSheet)
+      };
+    }
+  }
+  return { ok: false, error: 'ไม่พบอุปกรณ์ ' + toolId };
+}
+
+function borrowTool_(body) {
+  const { toolsSheet, toolLogsSheet } = setupSheets();
+  const toolId = String(body.toolId || '').trim().toUpperCase();
+  const borrower = String(body.borrower || '').trim();
+  const department = String(body.department || '').trim();
+  const dueDate = String(body.dueDate || '').trim();
+  const note = String(body.note || '').trim();
+
+  if (!borrower) return { ok: false, error: 'กรุณาระบุชื่อผู้ยืม' };
+
+  const rows = toolsSheet.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    const active = rows[i][13] === '' ? true : String(rows[i][13]).toUpperCase() !== 'FALSE';
+    if (!active) continue;
+    if (String(rows[i][0] || '').trim().toUpperCase() === toolId) {
+      const status = String(rows[i][5] || 'AVAILABLE').trim().toUpperCase();
+      if (status === 'BORROWED') {
+        return {
+          ok: false,
+          error: 'อุปกรณ์นี้ถูกยืมอยู่โดย ' + String(rows[i][6] || '-') + ' ไม่สามารถยืมซ้ำได้จนกว่าจะคืน'
+        };
+      }
+      const nowIso = new Date().toISOString();
+      const toolName = String(rows[i][1] || '');
+      toolsSheet.getRange(i + 1, 6, 1, 5).setValues([[
+        'BORROWED', borrower, department, nowIso, dueDate
+      ]]);
+      toolsSheet.getRange(i + 1, 13).setValue(nowIso);
+      toolLogsSheet.appendRow([
+        'TL-' + Date.now(), nowIso, 'BORROW', toolId, toolName,
+        borrower, department, dueDate, note
+      ]);
+      return {
+        ok: true,
+        tools: readToolsList_(toolsSheet),
+        toolLogs: readToolLogsList_(toolLogsSheet),
+        serverTime: nowIso
+      };
+    }
+  }
+  return { ok: false, error: 'ไม่พบอุปกรณ์ ' + toolId };
+}
+
+function returnTool_(body) {
+  const { toolsSheet, toolLogsSheet } = setupSheets();
+  const toolId = String(body.toolId || '').trim().toUpperCase();
+  const actor = String(body.actor || '').trim();
+  const note = String(body.note || '').trim();
+
+  const rows = toolsSheet.getDataRange().getValues();
+  for (let i = 1; i < rows.length; i++) {
+    const active = rows[i][13] === '' ? true : String(rows[i][13]).toUpperCase() !== 'FALSE';
+    if (!active) continue;
+    if (String(rows[i][0] || '').trim().toUpperCase() === toolId) {
+      const status = String(rows[i][5] || 'AVAILABLE').trim().toUpperCase();
+      if (status !== 'BORROWED') {
+        return { ok: false, error: 'อุปกรณ์นี้ไม่ได้อยู่ในสถานะถูกยืม' };
+      }
+      const nowIso = new Date().toISOString();
+      const toolName = String(rows[i][1] || '');
+      const prevBorrower = String(rows[i][6] || '');
+      const prevDept = String(rows[i][7] || '');
+      toolsSheet.getRange(i + 1, 6, 1, 5).setValues([['AVAILABLE', '', '', '', '']]);
+      toolsSheet.getRange(i + 1, 13).setValue(nowIso);
+      toolLogsSheet.appendRow([
+        'TL-' + Date.now(), nowIso, 'RETURN', toolId, toolName,
+        actor || prevBorrower, prevDept, '', note
+      ]);
+      return {
+        ok: true,
+        tools: readToolsList_(toolsSheet),
+        toolLogs: readToolLogsList_(toolLogsSheet),
+        serverTime: nowIso
+      };
+    }
+  }
+  return { ok: false, error: 'ไม่พบอุปกรณ์ ' + toolId };
 }
 
 function getReportData_(startDateStr, endDateStr) {

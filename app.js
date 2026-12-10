@@ -7,6 +7,7 @@ const STORAGE_KEYS = {
   gasPin: 'office_inv_gas_pin',
   theme: 'office_inv_theme',
   localData: 'office_inv_local_data_v1',
+  localTools: 'office_inv_local_tools_v1',
   localUsers: 'office_inv_local_users_v1',
   sessionUser: 'office_inv_session_user_v1',
   lastActor: 'office_inv_last_actor',
@@ -17,6 +18,7 @@ const VIEW_TITLES = {
   dashboard: 'ภาพรวมคลัง',
   counter: 'เบิก-รับสินค้า',
   items: 'คลังสินค้า',
+  tools: 'คลังอุปกรณ์และเครื่องมือ',
   history: 'ประวัติรายการ',
   alerts: 'ใกล้หมดสต็อก',
   reports: 'สรุปตามช่วงวันที่',
@@ -50,15 +52,20 @@ const state = {
   items: [],
   transactions: [],
   users: [],
+  tools: [],
+  toolLogs: [],
   reportTx: [],
   reportRange: { startDate: '', endDate: '' },
   categories: [...DEFAULT_CATEGORIES],
   departments: [...DEFAULT_DEPARTMENTS],
   activeView: 'dashboard',
+  toolsSubtab: 'list',
   txMode: 'OUT', // OUT | IN | ADJUST
   slip: [],
   itemsPage: 1,
   historyPage: 1,
+  toolsPage: 1,
+  toolLogsPage: 1,
   gasUrl: localStorage.getItem(STORAGE_KEYS.gasUrl) || DEFAULT_GAS_URL,
   gasPin: localStorage.getItem(STORAGE_KEYS.gasPin) || '',
   loading: false,
@@ -329,8 +336,11 @@ async function fetchBootstrap() {
   setGlobalError('');
   if (!isSheetsConnected()) {
     const local = readLocalStore();
+    const localTools = readLocalToolsStore();
     state.items = local.items;
     state.transactions = local.transactions;
+    state.tools = localTools.tools;
+    state.toolLogs = localTools.toolLogs;
     state.users = readLocalUsers().map(({ password, ...rest }) => rest);
     state.categories = [...DEFAULT_CATEGORIES];
     state.departments = [...DEFAULT_DEPARTMENTS];
@@ -354,6 +364,8 @@ async function fetchBootstrap() {
     state.items = data.items || [];
     state.transactions = data.transactions || [];
     state.users = data.users || [];
+    state.tools = data.tools || [];
+    state.toolLogs = data.toolLogs || [];
     if (Array.isArray(data.categories) && data.categories.length) {
       state.categories = Array.from(new Set([...data.categories, ...DEFAULT_CATEGORIES]));
     }
@@ -366,6 +378,241 @@ async function fetchBootstrap() {
   } finally {
     setLoading(false);
   }
+}
+
+function readLocalToolsStore() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.localTools);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        tools: Array.isArray(parsed.tools) ? parsed.tools : [],
+        toolLogs: Array.isArray(parsed.toolLogs) ? parsed.toolLogs : []
+      };
+    }
+  } catch (_) {}
+  return { tools: [], toolLogs: [] };
+}
+
+function writeLocalToolsStore(tools, toolLogs) {
+  localStorage.setItem(STORAGE_KEYS.localTools, JSON.stringify({ tools, toolLogs }));
+}
+
+function generateLocalToolId() {
+  let maxNum = 0;
+  for (const t of state.tools) {
+    const m = /^EQP-(\d+)$/i.exec(t.toolId);
+    if (m) maxNum = Math.max(maxNum, parseInt(m[1], 10));
+  }
+  return 'EQP-' + String(maxNum + 1).padStart(3, '0');
+}
+
+function compressImageToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('ไม่สามารถอ่านไฟล์รูปภาพได้'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('ไฟล์นี้ไม่ใช่รูปภาพที่รองรับ'));
+      img.onload = () => {
+        const maxDim = 320;
+        let w = img.width;
+        let h = img.height;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        if (dataUrl.length > 44000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.5);
+        }
+        if (dataUrl.length > 47000) {
+          reject(new Error('ไฟล์รูปภาพมีรายละเอียดสูงเกินไป กรุณาเลือกรูปอื่น'));
+          return;
+        }
+        resolve(dataUrl);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function apiUpsertTool(payload) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'upsertTool', ...payload });
+      state.tools = data.tools || [];
+      state.toolLogs = data.toolLogs || [];
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const isEdit = Boolean(payload.isEdit);
+  let toolId = (payload.toolId || '').trim().toUpperCase();
+  if (!isEdit && !toolId) toolId = generateLocalToolId();
+
+  if (isEdit) {
+    const idx = state.tools.findIndex(t => t.toolId === payload.originalToolId);
+    if (idx === -1) throw new Error('ไม่พบอุปกรณ์ที่ต้องการแก้ไข');
+    state.tools[idx] = {
+      ...state.tools[idx],
+      toolId,
+      name: payload.name,
+      category: payload.category,
+      serialNo: payload.serialNo,
+      location: payload.location,
+      note: payload.note,
+      photo: payload.photo,
+      updatedAt: now
+    };
+  } else {
+    if (state.tools.some(t => t.toolId.toUpperCase() === toolId)) {
+      throw new Error('รหัสอุปกรณ์ ' + toolId + ' มีอยู่ในระบบแล้ว');
+    }
+    state.tools.push({
+      toolId,
+      name: payload.name,
+      category: payload.category,
+      serialNo: payload.serialNo,
+      location: payload.location,
+      status: 'AVAILABLE',
+      borrower: '',
+      borrowerDept: '',
+      borrowedAt: '',
+      dueDate: '',
+      note: payload.note,
+      photo: payload.photo,
+      updatedAt: now
+    });
+  }
+  writeLocalToolsStore(state.tools, state.toolLogs);
+  renderAll();
+}
+
+async function apiDeleteTool(toolId) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'deleteTool', toolId });
+      state.tools = data.tools || [];
+      state.toolLogs = data.toolLogs || [];
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const target = state.tools.find(t => t.toolId === toolId);
+  if (!target) throw new Error('ไม่พบอุปกรณ์');
+  if (target.status === 'BORROWED') {
+    throw new Error('ไม่สามารถลบอุปกรณ์ที่กำลังถูกยืมอยู่ได้ กรุณารับคืนก่อน');
+  }
+  state.tools = state.tools.filter(t => t.toolId !== toolId);
+  writeLocalToolsStore(state.tools, state.toolLogs);
+  renderAll();
+}
+
+async function apiBorrowTool(payload) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'borrowTool', ...payload });
+      state.tools = data.tools || [];
+      state.toolLogs = data.toolLogs || [];
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const tool = state.tools.find(t => t.toolId === payload.toolId);
+  if (!tool) throw new Error('ไม่พบอุปกรณ์');
+  if (tool.status === 'BORROWED') {
+    throw new Error(`อุปกรณ์นี้ถูกยืมอยู่โดย ${tool.borrower} ไม่สามารถยืมซ้ำได้จนกว่าจะคืน`);
+  }
+  const now = new Date().toISOString();
+  tool.status = 'BORROWED';
+  tool.borrower = payload.borrower;
+  tool.borrowerDept = payload.department;
+  tool.borrowedAt = now;
+  tool.dueDate = payload.dueDate || '';
+  tool.updatedAt = now;
+
+  state.toolLogs.unshift({
+    logId: 'TL-' + Date.now(),
+    timestamp: now,
+    action: 'BORROW',
+    toolId: tool.toolId,
+    toolName: tool.name,
+    actor: payload.borrower,
+    department: payload.department,
+    dueDate: payload.dueDate || '',
+    note: payload.note || ''
+  });
+  writeLocalToolsStore(state.tools, state.toolLogs);
+  renderAll();
+}
+
+async function apiReturnTool(payload) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({ action: 'returnTool', ...payload });
+      state.tools = data.tools || [];
+      state.toolLogs = data.toolLogs || [];
+      renderAll();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  const tool = state.tools.find(t => t.toolId === payload.toolId);
+  if (!tool) throw new Error('ไม่พบอุปกรณ์');
+  if (tool.status !== 'BORROWED') throw new Error('อุปกรณ์นี้ไม่ได้อยู่ในสถานะถูกยืม');
+  const now = new Date().toISOString();
+  const prevBorrower = tool.borrower;
+  const prevDept = tool.borrowerDept;
+  tool.status = 'AVAILABLE';
+  tool.borrower = '';
+  tool.borrowerDept = '';
+  tool.borrowedAt = '';
+  tool.dueDate = '';
+  tool.updatedAt = now;
+
+  state.toolLogs.unshift({
+    logId: 'TL-' + Date.now(),
+    timestamp: now,
+    action: 'RETURN',
+    toolId: tool.toolId,
+    toolName: tool.name,
+    actor: payload.actor || prevBorrower,
+    department: prevDept,
+    dueDate: '',
+    note: payload.note || ''
+  });
+  writeLocalToolsStore(state.tools, state.toolLogs);
+  renderAll();
 }
 
 async function apiUpsertUser(payload) {
@@ -861,6 +1108,7 @@ function renderSummary() {
 
   $('statLowCard').classList.toggle('is-alert', lowItems.length > 0);
   $('navItemsCount').textContent = totalSkus;
+  $('navToolsCount').textContent = state.tools.length;
   $('navUsersCount').textContent = state.users.length;
   const navLow = $('navLowCount');
   navLow.textContent = lowItems.length;
@@ -885,6 +1133,7 @@ function renderSelectOptions() {
   }
 
   $('newUserDepartment').innerHTML = deptOpts;
+  $('borrowerDeptInput').innerHTML = deptOpts;
 
   const catFilter = $('itemCategoryFilter');
   const currentFilter = catFilter.value;
@@ -1311,6 +1560,210 @@ function renderUsersView() {
   }).join('');
 }
 
+function renderToolsView() {
+  const q = ($('toolSearchInput').value || '').trim().toLowerCase();
+  const statusFilter = $('toolStatusFilter').value;
+
+  const filtered = state.tools.filter(t => {
+    if (statusFilter && t.status !== statusFilter) return false;
+    if (!q) return true;
+    return t.toolId.toLowerCase().includes(q) ||
+      t.name.toLowerCase().includes(q) ||
+      (t.serialNo || '').toLowerCase().includes(q) ||
+      (t.borrower || '').toLowerCase().includes(q) ||
+      (t.location || '').toLowerCase().includes(q);
+  });
+
+  const isEmpty = filtered.length === 0;
+  $('toolsEmptyState').hidden = !isEmpty;
+  $('toolsGrid').hidden = isEmpty;
+
+  if (isEmpty) {
+    $('toolsPagination').hidden = true;
+  } else {
+    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    if (state.toolsPage > totalPages) state.toolsPage = totalPages;
+    if (state.toolsPage < 1) state.toolsPage = 1;
+    const pageSlice = filtered.slice((state.toolsPage - 1) * PAGE_SIZE, state.toolsPage * PAGE_SIZE);
+
+    $('toolsGrid').innerHTML = pageSlice.map(t => {
+      const isBorrowed = t.status === 'BORROWED';
+      const photoHtml = t.photo
+        ? `<img src="${escapeHtml(t.photo)}" width="320" height="200" alt="รูปอุปกรณ์ ${escapeHtml(t.name)}">`
+        : `<div class="tool-photo-empty" aria-hidden="true">
+             <svg width="28" height="28" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square">
+               <path d="M13.5 3.5a3.5 3.5 0 0 0-4.4 4.4L3 14v3h3l6.1-6.1a3.5 3.5 0 0 0 4.4-4.4l-2 2-2-2 2-2Z"></path>
+             </svg>
+             <span>ไม่มีรูปภาพ</span>
+           </div>`;
+
+      const borrowInfoHtml = isBorrowed
+        ? `<div class="tool-borrow-box">
+             <div><strong>กำลังถูกยืมโดย:</strong> ${escapeHtml(t.borrower)} (${escapeHtml(t.borrowerDept || '-')})</div>
+             <div>ยืมเมื่อ: ${formatDateTime(t.borrowedAt)}${t.dueDate ? ` | กำหนดคืน: <span class="mono">${escapeHtml(t.dueDate)}</span>` : ''}</div>
+           </div>`
+        : '';
+
+      return `
+        <article class="tool-card ${isBorrowed ? 'is-borrowed' : ''}">
+          <div class="tool-photo-wrap">${photoHtml}</div>
+          <div class="tool-card-body">
+            <div class="tool-card-head">
+              <div>
+                <span class="mono lookup-meta">${escapeHtml(t.toolId)}</span>
+                <h3>${escapeHtml(t.name)}</h3>
+              </div>
+              <span class="chip ${isBorrowed ? 'chip-out' : 'chip-ok'}">${isBorrowed ? 'ถูกยืมแล้ว' : 'ว่าง (พร้อมยืม)'}</span>
+            </div>
+            <div class="item-card-meta">
+              <span>หมวด: ${escapeHtml(t.category || '-')}</span>
+              ${t.serialNo ? `<span class="mono">S/N: ${escapeHtml(t.serialNo)}</span>` : ''}
+              <span>เก็บ: ${escapeHtml(t.location || '-')}</span>
+            </div>
+            ${t.note ? `<div class="lookup-meta">${escapeHtml(t.note)}</div>` : ''}
+            ${borrowInfoHtml}
+          </div>
+          <div class="tool-card-foot">
+            ${isBorrowed
+              ? `<button type="button" class="btn btn-sm btn-out tool-primary-action" data-return-tool="${escapeHtml(t.toolId)}">รับคืนอุปกรณ์</button>`
+              : `<button type="button" class="btn btn-sm btn-primary tool-primary-action" data-borrow-tool="${escapeHtml(t.toolId)}">ยืมอุปกรณ์</button>`
+            }
+            <button type="button" class="btn btn-sm" data-edit-tool="${escapeHtml(t.toolId)}">แก้ไข</button>
+            <button type="button" class="btn btn-sm btn-danger" data-delete-tool="${escapeHtml(t.toolId)}" ${isBorrowed ? 'disabled title="ต้องรับคืนก่อนจึงจะลบได้"' : ''}>ลบ</button>
+          </div>
+        </article>
+      `;
+    }).join('');
+
+    renderPagination('toolsPagination', filtered.length, state.toolsPage, 'tools');
+  }
+
+  // Render Tool Borrow/Return Logs (10 per page)
+  const logs = state.toolLogs || [];
+  const logsEmpty = logs.length === 0;
+  $('toolLogsEmptyState').hidden = !logsEmpty;
+  $('toolLogsTableWrap').hidden = logsEmpty;
+  $('toolLogsMobileCards').hidden = logsEmpty;
+
+  if (logsEmpty) {
+    $('toolLogsPagination').hidden = true;
+    return;
+  }
+
+  const totalLogPages = Math.max(1, Math.ceil(logs.length / PAGE_SIZE));
+  if (state.toolLogsPage > totalLogPages) state.toolLogsPage = totalLogPages;
+  if (state.toolLogsPage < 1) state.toolLogsPage = 1;
+  const logSlice = logs.slice((state.toolLogsPage - 1) * PAGE_SIZE, state.toolLogsPage * PAGE_SIZE);
+
+  $('toolLogsTableBody').innerHTML = logSlice.map(l => {
+    const isBorrow = l.action === 'BORROW';
+    return `
+      <tr>
+        <td style="white-space:nowrap;">${formatDateTime(l.timestamp)}</td>
+        <td><span class="chip ${isBorrow ? 'chip-out' : 'chip-in'}">${isBorrow ? 'ยืมออก' : 'รับคืน'}</span></td>
+        <td>
+          <strong>${escapeHtml(l.toolName)}</strong>
+          <div class="lookup-meta mono">${escapeHtml(l.toolId)}</div>
+        </td>
+        <td>
+          <div>${escapeHtml(l.actor || '-')}</div>
+          <div class="lookup-meta">${escapeHtml(l.department || '-')}</div>
+        </td>
+        <td class="mono">${escapeHtml(l.dueDate || '-')}</td>
+        <td>${escapeHtml(l.note || '-')}</td>
+      </tr>
+    `;
+  }).join('');
+
+  $('toolLogsMobileCards').innerHTML = logSlice.map(l => {
+    const isBorrow = l.action === 'BORROW';
+    return `
+      <article class="item-card">
+        <div class="item-card-top">
+          <div>
+            <span class="chip ${isBorrow ? 'chip-out' : 'chip-in'}">${isBorrow ? 'ยืมออก' : 'รับคืน'}</span>
+            <h3 style="margin:6px 0 0; font-size:0.98rem;">${escapeHtml(l.toolName)}</h3>
+          </div>
+          <span class="mono lookup-meta">${escapeHtml(l.toolId)}</span>
+        </div>
+        <div class="item-card-meta">
+          <span>${formatDateTime(l.timestamp)}</span>
+          <span>ผู้ทำรายการ: ${escapeHtml(l.actor || '-')} (${escapeHtml(l.department || '-')})</span>
+          ${l.dueDate ? `<span>กำหนดคืน: <strong class="mono">${escapeHtml(l.dueDate)}</strong></span>` : ''}
+          ${l.note ? `<span>หมายเหตุ: ${escapeHtml(l.note)}</span>` : ''}
+        </div>
+      </article>
+    `;
+  }).join('');
+
+  renderPagination('toolLogsPagination', logs.length, state.toolLogsPage, 'toolLogs');
+}
+
+function openToolDialog(toolIdToEdit = null) {
+  $('toolForm').reset();
+  $('toolPhotoData').value = '';
+  $('toolPhotoPreview').innerHTML = '<span class="field-hint">ยังไม่ได้เลือกรูปภาพ</span>';
+  $('removeToolPhotoBtn').hidden = true;
+
+  if (toolIdToEdit) {
+    const t = state.tools.find(x => x.toolId === toolIdToEdit);
+    if (!t) return;
+    $('toolDialogTitle').textContent = 'แก้ไขข้อมูลอุปกรณ์';
+    $('toolIsEdit').value = 'true';
+    $('toolOriginalId').value = t.toolId;
+    $('toolIdInput').value = t.toolId;
+    $('toolNameInput').value = t.name;
+    $('toolCategoryInput').value = t.category || 'เครื่องมือช่าง';
+    $('toolSerialInput').value = t.serialNo || '';
+    $('toolLocationInput').value = t.location || '';
+    $('toolNoteInput').value = t.note || '';
+    if (t.photo) {
+      $('toolPhotoData').value = t.photo;
+      $('toolPhotoPreview').innerHTML = `<img src="${escapeHtml(t.photo)}" width="320" height="180" alt="ตัวอย่างรูปอุปกรณ์">`;
+      $('removeToolPhotoBtn').hidden = false;
+    }
+  } else {
+    $('toolDialogTitle').textContent = 'เพิ่มอุปกรณ์และเครื่องมือใหม่';
+    $('toolIsEdit').value = 'false';
+    $('toolOriginalId').value = '';
+  }
+
+  $('toolDialog').showModal();
+  $('toolNameInput').focus();
+}
+
+function openBorrowDialog(toolId) {
+  const t = state.tools.find(x => x.toolId === toolId);
+  if (!t) return;
+  if (t.status === 'BORROWED') {
+    showToast(`อุปกรณ์นี้ถูกยืมอยู่โดย ${t.borrower} ไม่สามารถยืมซ้ำได้จนกว่าจะคืน`, true);
+    return;
+  }
+  $('borrowForm').reset();
+  renderSelectOptions();
+  $('borrowToolId').value = t.toolId;
+  $('borrowToolSummary').textContent = `อุปกรณ์: ${t.name} (${t.toolId})`;
+  $('borrowerNameInput').value = (state.currentUser && state.currentUser.fullName) || '';
+  if (state.currentUser && state.currentUser.department && state.departments.includes(state.currentUser.department)) {
+    $('borrowerDeptInput').value = state.currentUser.department;
+  }
+  $('borrowDialog').showModal();
+  $('borrowerNameInput').focus();
+}
+
+function openReturnDialog(toolId) {
+  const t = state.tools.find(x => x.toolId === toolId);
+  if (!t || t.status !== 'BORROWED') return;
+  $('returnForm').reset();
+  $('returnToolId').value = t.toolId;
+  $('returnToolSummary').innerHTML = `
+    <strong>${escapeHtml(t.name)}</strong> (<span class="mono">${escapeHtml(t.toolId)}</span>)<br>
+    ผู้ยืม: <strong>${escapeHtml(t.borrower)}</strong> (${escapeHtml(t.borrowerDept || '-')}) | ยืมเมื่อ ${formatDateTime(t.borrowedAt)}
+  `;
+  $('returnDialog').showModal();
+  $('returnNoteInput').focus();
+}
+
 function renderAll() {
   renderConnectionStatus();
   renderSummary();
@@ -1318,6 +1771,7 @@ function renderAll() {
   renderDashboardPanels();
   renderSlip();
   renderItemsView();
+  renderToolsView();
   renderHistoryView();
   renderAlertsView();
   renderUsersView();
@@ -2030,6 +2484,115 @@ function bindEvents() {
     }
   });
 
+  // Equipment & Tools (Borrow / Return / Photo Upload)
+  document.querySelectorAll('[data-tools-subtab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const sub = btn.dataset.toolsSubtab;
+      state.toolsSubtab = sub;
+      document.querySelectorAll('[data-tools-subtab]').forEach(b => {
+        b.setAttribute('aria-selected', String(b.dataset.toolsSubtab === sub));
+      });
+      $('toolsListPanel').hidden = sub !== 'list';
+      $('toolsLogsPanel').hidden = sub !== 'logs';
+    });
+  });
+
+  $('addToolBtn').addEventListener('click', () => openToolDialog(null));
+  $('emptyAddToolBtn').addEventListener('click', () => openToolDialog(null));
+
+  $('toolSearchInput').addEventListener('input', () => {
+    state.toolsPage = 1;
+    renderToolsView();
+  });
+  $('toolStatusFilter').addEventListener('change', () => {
+    state.toolsPage = 1;
+    renderToolsView();
+  });
+
+  $('toolPhotoInput').addEventListener('change', async (e) => {
+    const file = e.target.files && e.target.files[0];
+    if (!file) return;
+    try {
+      const dataUrl = await compressImageToDataUrl(file);
+      $('toolPhotoData').value = dataUrl;
+      $('toolPhotoPreview').innerHTML = `<img src="${escapeHtml(dataUrl)}" width="320" height="180" alt="ตัวอย่างรูปอุปกรณ์">`;
+      $('removeToolPhotoBtn').hidden = false;
+    } catch (err) {
+      showToast(err.message, true);
+      e.target.value = '';
+    }
+  });
+
+  $('removeToolPhotoBtn').addEventListener('click', () => {
+    $('toolPhotoData').value = '';
+    $('toolPhotoInput').value = '';
+    $('toolPhotoPreview').innerHTML = '<span class="field-hint">ยังไม่ได้เลือกรูปภาพ</span>';
+    $('removeToolPhotoBtn').hidden = true;
+  });
+
+  $('toolForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const payload = {
+      isEdit: $('toolIsEdit').value === 'true',
+      originalToolId: $('toolOriginalId').value,
+      toolId: $('toolIdInput').value.trim(),
+      name: $('toolNameInput').value.trim(),
+      category: $('toolCategoryInput').value,
+      serialNo: $('toolSerialInput').value.trim(),
+      location: $('toolLocationInput').value.trim(),
+      note: $('toolNoteInput').value.trim(),
+      photo: $('toolPhotoData').value
+    };
+    if (!payload.name) {
+      showToast('กรุณาระบุชื่ออุปกรณ์หรือเครื่องมือ', true);
+      return;
+    }
+    try {
+      await apiUpsertTool(payload);
+      $('toolDialog').close();
+      showToast(payload.isEdit ? 'อัปเดตข้อมูลอุปกรณ์แล้ว' : 'เพิ่มอุปกรณ์ใหม่เรียบร้อยแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('borrowForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const borrower = $('borrowerNameInput').value.trim();
+    if (!borrower) {
+      showToast('กรุณาระบุชื่อผู้ยืม', true);
+      return;
+    }
+    try {
+      await apiBorrowTool({
+        toolId: $('borrowToolId').value,
+        borrower,
+        department: $('borrowerDeptInput').value,
+        dueDate: $('borrowDueDateInput').value,
+        note: $('borrowNoteInput').value.trim()
+      });
+      $('borrowDialog').close();
+      showToast('บันทึกการยืมอุปกรณ์เรียบร้อยแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  $('returnForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await apiReturnTool({
+        toolId: $('returnToolId').value,
+        actor: (state.currentUser && state.currentUser.fullName) || '',
+        note: $('returnNoteInput').value.trim()
+      });
+      $('returnDialog').close();
+      showToast('บันทึกการรับคืนอุปกรณ์เรียบร้อยแล้ว');
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
   // Filters & Export
   $('itemSearchInput').addEventListener('input', () => {
     state.itemsPage = 1;
@@ -2064,6 +2627,43 @@ function bindEvents() {
         state.historyPage = nextPage;
         renderHistoryView();
         $('view-history').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (target === 'tools') {
+        state.toolsPage = nextPage;
+        renderToolsView();
+        $('view-tools').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } else if (target === 'toolLogs') {
+        state.toolLogsPage = nextPage;
+        renderToolsView();
+        $('view-tools').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      return;
+    }
+    const borrowBtn = e.target.closest('[data-borrow-tool]');
+    if (borrowBtn) {
+      openBorrowDialog(borrowBtn.dataset.borrowTool);
+      return;
+    }
+    const returnBtn = e.target.closest('[data-return-tool]');
+    if (returnBtn) {
+      openReturnDialog(returnBtn.dataset.returnTool);
+      return;
+    }
+    const editToolBtn = e.target.closest('[data-edit-tool]');
+    if (editToolBtn) {
+      openToolDialog(editToolBtn.dataset.editTool);
+      return;
+    }
+    const delToolBtn = e.target.closest('[data-delete-tool]');
+    if (delToolBtn && !delToolBtn.disabled) {
+      const tid = delToolBtn.dataset.deleteTool;
+      const tool = state.tools.find(t => t.toolId === tid);
+      if (tool && window.confirm(`ยืนยันลบอุปกรณ์ "${tool.name}" (${tid}) ออกจากคลัง?`)) {
+        try {
+          await apiDeleteTool(tid);
+          showToast('ลบอุปกรณ์ ' + tid + ' แล้ว');
+        } catch (err) {
+          showToast(err.message, true);
+        }
       }
       return;
     }
