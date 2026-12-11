@@ -45,7 +45,7 @@
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
   /* Layout */
-  --sidebar-w: 248px;
+  --sidebar-w: 272px;
   --sidebar-collapsed-w: 72px;
   --header-h: 60px;
   --bottom-nav-h: 68px;
@@ -297,7 +297,21 @@ input:disabled,
   display: flex;
   align-items: center;
   gap: 10px;
+  flex: 1;
   min-width: 0;
+}
+
+.brand-text {
+  flex: 1;
+  min-width: 0;
+}
+
+#sidebarCollapseBtn {
+  flex-shrink: 0;
+}
+
+.app-shell.is-collapsed #sidebarCollapseBtn svg {
+  transform: rotate(180deg);
 }
 
 .brand-mark {
@@ -312,10 +326,11 @@ input:disabled,
 }
 
 .brand-title {
+  display: block;
   margin: 0;
-  font-size: 1rem;
+  font-size: 0.96rem;
   font-weight: 700;
-  line-height: 1.2;
+  line-height: 1.25;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
