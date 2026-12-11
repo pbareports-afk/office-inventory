@@ -40,6 +40,92 @@ const DEFAULT_DEPARTMENTS = [
   'ผู้บริหาร'
 ];
 
+const DEFAULT_TOOL_CATEGORIES = [
+  'เครื่องมือช่าง',
+  'อุปกรณ์ไอทีและโสตทัศนูปกรณ์',
+  'อุปกรณ์สำนักงานส่วนกลาง',
+  'อุปกรณ์ถ่ายภาพและเสียง',
+  'อื่นๆ'
+];
+
+const SESSIONS_PROP_KEY = 'SESSIONS_JSON';
+const SESSION_TTL_MS = 15 * 24 * 60 * 60 * 1000;
+const MAX_SESSIONS = 100;
+
+function formatDateOnly_(val) {
+  if (!val) return '';
+  if (val instanceof Date) {
+    if (isNaN(val.getTime())) return '';
+    return Utilities.formatDate(val, 'Asia/Bangkok', 'yyyy-MM-dd');
+  }
+  const str = String(val).trim();
+  if (!str) return '';
+  const m = /^(\d{4}-\d{2}-\d{2})/.exec(str);
+  if (m) return m[1];
+  const parsed = new Date(str);
+  if (!isNaN(parsed.getTime())) {
+    return Utilities.formatDate(parsed, 'Asia/Bangkok', 'yyyy-MM-dd');
+  }
+  return str;
+}
+
+function loadSessions_() {
+  try {
+    const raw = PropertiesService.getScriptProperties().getProperty(SESSIONS_PROP_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === 'object') ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveSession_(token, sessionData) {
+  const now = Date.now();
+  const sessions = loadSessions_();
+  sessions[token] = sessionData;
+
+  const entries = Object.keys(sessions)
+    .map(function (k) { return { token: k, data: sessions[k] }; })
+    .filter(function (entry) {
+      return entry.data && Number(entry.data.expiresAt || 0) > now;
+    })
+    .sort(function (a, b) {
+      return Number(b.data.expiresAt || 0) - Number(a.data.expiresAt || 0);
+    })
+    .slice(0, MAX_SESSIONS);
+
+  const nextMap = {};
+  for (let i = 0; i < entries.length; i++) {
+    nextMap[entries[i].token] = entries[i].data;
+  }
+
+  let serialized = JSON.stringify(nextMap);
+  while (serialized.length > 8500 && entries.length > 1) {
+    const removed = entries.pop();
+    delete nextMap[removed.token];
+    serialized = JSON.stringify(nextMap);
+  }
+
+  PropertiesService.getScriptProperties().setProperty(SESSIONS_PROP_KEY, serialized);
+}
+
+function requireAuth_(token, requireAdmin) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) {
+    return { ok: false, error: 'เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่', authExpired: true };
+  }
+  const sessions = loadSessions_();
+  const session = sessions[cleanToken];
+  if (!session || !session.expiresAt || Date.now() > Number(session.expiresAt)) {
+    return { ok: false, error: 'เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่', authExpired: true };
+  }
+  if (requireAdmin && String(session.role || '').toUpperCase() !== 'ADMIN') {
+    return { ok: false, error: 'ไม่มีสิทธิ์ดำเนินการ (เฉพาะผู้ดูแลระบบ)' };
+  }
+  return { ok: true, session: session };
+}
+
 function getSpreadsheet_() {
   return SpreadsheetApp.getActiveSpreadsheet();
 }
@@ -68,10 +154,14 @@ function setupSheets() {
     itemsSheet = ss.insertSheet(SHEET_ITEMS);
     itemsSheet.appendRow([
       'sku', 'name', 'category', 'unit', 'qty',
-      'min_stock', 'location', 'note', 'updated_at', 'active'
+      'min_stock', 'location', 'note', 'updated_at', 'active', 'expiry_date'
     ]);
     itemsSheet.setFrozenRows(1);
-    itemsSheet.getRange('A1:J1').setFontWeight('bold').setBackground('#ECE8DF');
+    itemsSheet.getRange('A1:K1').setFontWeight('bold').setBackground('#ECE8DF');
+  } else {
+    if (itemsSheet.getLastColumn() < 11) {
+      itemsSheet.getRange(1, 11).setValue('expiry_date').setFontWeight('bold').setBackground('#ECE8DF');
+    }
   }
 
   let txSheet = ss.getSheetByName(SHEET_TX);
@@ -117,8 +207,21 @@ function setupSheets() {
     settingsSheet.appendRow(['key', 'value']);
     settingsSheet.appendRow(['categories', DEFAULT_CATEGORIES.join(',')]);
     settingsSheet.appendRow(['departments', DEFAULT_DEPARTMENTS.join(',')]);
+    settingsSheet.appendRow(['tool_categories', DEFAULT_TOOL_CATEGORIES.join(',')]);
     settingsSheet.setFrozenRows(1);
     settingsSheet.getRange('A1:B1').setFontWeight('bold').setBackground('#ECE8DF');
+  } else {
+    const setRows = settingsSheet.getDataRange().getValues();
+    let hasToolCategories = false;
+    for (let i = 1; i < setRows.length; i++) {
+      if (String(setRows[i][0] || '').trim() === 'tool_categories') {
+        hasToolCategories = true;
+        break;
+      }
+    }
+    if (!hasToolCategories) {
+      settingsSheet.appendRow(['tool_categories', DEFAULT_TOOL_CATEGORIES.join(',')]);
+    }
   }
 
   let toolsSheet = ss.getSheetByName(SHEET_TOOLS);
@@ -138,10 +241,14 @@ function setupSheets() {
     toolLogsSheet = ss.insertSheet(SHEET_TOOL_LOGS);
     toolLogsSheet.appendRow([
       'log_id', 'timestamp', 'action', 'tool_id', 'tool_name',
-      'actor', 'department', 'due_date', 'note'
+      'actor', 'department', 'due_date', 'note', 'signature'
     ]);
     toolLogsSheet.setFrozenRows(1);
-    toolLogsSheet.getRange('A1:I1').setFontWeight('bold').setBackground('#ECE8DF');
+    toolLogsSheet.getRange('A1:J1').setFontWeight('bold').setBackground('#ECE8DF');
+  } else {
+    if (toolLogsSheet.getLastColumn() < 10) {
+      toolLogsSheet.getRange(1, 10).setValue('signature').setFontWeight('bold').setBackground('#ECE8DF');
+    }
   }
 
   return { itemsSheet, txSheet, usersSheet, settingsSheet, toolsSheet, toolLogsSheet };
@@ -177,10 +284,14 @@ function doGet(e) {
     }
 
     if (action === 'getBootstrap') {
-      return jsonResponse_(getBootstrapData_());
+      const auth = requireAuth_(params.token, false);
+      if (!auth.ok) return jsonResponse_(auth);
+      return jsonResponse_(getBootstrapData_(auth.session));
     }
 
     if (action === 'getReport') {
+      const auth = requireAuth_(params.token, true);
+      if (!auth.ok) return jsonResponse_(auth);
       return jsonResponse_(getReportData_(params.startDate || '', params.endDate || ''));
     }
 
@@ -206,6 +317,18 @@ function doPost(e) {
     if (action === 'login') {
       return jsonResponse_(loginUser_(body));
     }
+
+    const adminOnlyActions = [
+      'upsertUser', 'deleteUser', 'changePassword',
+      'upsertItem', 'deleteItem', 'upsertTool', 'deleteTool', 'saveSettings'
+    ];
+    const isAdjustTx = action === 'recordTransaction' && String(body.type || '').toUpperCase() === 'ADJUST';
+    const requiresAdmin = adminOnlyActions.indexOf(action) !== -1 || isAdjustTx;
+    const auth = requireAuth_(body.token, requiresAdmin);
+    if (!auth.ok) {
+      return jsonResponse_(auth);
+    }
+
     if (action === 'changePassword') {
       return jsonResponse_(changePassword_(body));
     }
@@ -216,13 +339,13 @@ function doPost(e) {
       return jsonResponse_(deleteUser_(body));
     }
     if (action === 'upsertItem') {
-      return jsonResponse_(upsertItem_(body));
+      return jsonResponse_(upsertItem_(body, auth.session));
     }
     if (action === 'deleteItem') {
-      return jsonResponse_(deleteItem_(body));
+      return jsonResponse_(deleteItem_(body, auth.session));
     }
     if (action === 'recordTransaction') {
-      return jsonResponse_(recordTransaction_(body));
+      return jsonResponse_(recordTransaction_(body, auth.session));
     }
     if (action === 'upsertTool') {
       return jsonResponse_(upsertTool_(body));
@@ -235,6 +358,9 @@ function doPost(e) {
     }
     if (action === 'returnTool') {
       return jsonResponse_(returnTool_(body));
+    }
+    if (action === 'saveSettings') {
+      return jsonResponse_(saveSettings_(body));
     }
 
     return jsonResponse_({ ok: false, error: 'ไม่รู้จัก action: ' + action });
@@ -284,14 +410,24 @@ function loginUser_(body) {
     if (rowUser === username) {
       const storedHash = String(row[1] || '').trim();
       if (storedHash === hash || storedHash === password) {
+        const user = {
+          username: String(row[0]).trim(),
+          fullName: String(row[2] || '').trim(),
+          department: String(row[3] || '').trim(),
+          role: String(row[4] || 'STAFF').trim().toUpperCase()
+        };
+        const token = Utilities.getUuid();
+        saveSession_(token, {
+          username: user.username,
+          fullName: user.fullName,
+          department: user.department,
+          role: user.role,
+          expiresAt: Date.now() + SESSION_TTL_MS
+        });
         return {
           ok: true,
-          user: {
-            username: String(row[0]).trim(),
-            fullName: String(row[2] || '').trim(),
-            department: String(row[3] || '').trim(),
-            role: String(row[4] || 'STAFF').trim().toUpperCase()
-          }
+          user: user,
+          token: token
         };
       }
       return { ok: false, error: 'รหัสผ่านไม่ถูกต้อง' };
@@ -465,7 +601,7 @@ function parseTxRow_(row) {
   };
 }
 
-function getBootstrapData_() {
+function getBootstrapData_(session) {
   const { itemsSheet, txSheet, usersSheet, settingsSheet, toolsSheet, toolLogsSheet } = setupSheets();
 
   const itemValues = itemsSheet.getDataRange().getValues();
@@ -484,7 +620,8 @@ function getBootstrapData_() {
       minStock: Number(row[5] || 0),
       location: String(row[6] || '').trim(),
       note: String(row[7] || '').trim(),
-      updatedAt: row[8] ? String(row[8]) : ''
+      updatedAt: row[8] ? String(row[8]) : '',
+      expiryDate: row[10] ? formatDateOnly_(row[10]) : ''
     });
   }
 
@@ -496,7 +633,8 @@ function getBootstrapData_() {
     transactions.push(parseTxRow_(txValues[i]));
   }
 
-  const users = readUsersList_(usersSheet);
+  const isAdmin = session && String(session.role || '').toUpperCase() === 'ADMIN';
+  const users = isAdmin ? readUsersList_(usersSheet) : [];
 
   const settingsMap = {};
   const setValues = settingsSheet.getDataRange().getValues();
@@ -512,6 +650,9 @@ function getBootstrapData_() {
   const departments = settingsMap.departments
     ? settingsMap.departments.split(',').map(s => s.trim()).filter(Boolean)
     : DEFAULT_DEPARTMENTS;
+  const toolCategories = settingsMap.tool_categories
+    ? settingsMap.tool_categories.split(',').map(s => s.trim()).filter(Boolean)
+    : DEFAULT_TOOL_CATEGORIES;
 
   const tools = readToolsList_(toolsSheet);
   const toolLogs = readToolLogsList_(toolLogsSheet);
@@ -525,7 +666,65 @@ function getBootstrapData_() {
     toolLogs,
     categories,
     departments,
+    toolCategories,
     serverTime: new Date().toISOString()
+  };
+}
+
+function saveSettings_(body) {
+  const { settingsSheet } = setupSheets();
+
+  function cleanList(arr, fallback) {
+    if (!Array.isArray(arr)) return fallback;
+    const seen = {};
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const val = String(arr[i] || '').replace(/,/g, ' ').trim();
+      if (val && !seen[val]) {
+        seen[val] = true;
+        out.push(val);
+      }
+    }
+    return out;
+  }
+
+  const categories = cleanList(body.categories, DEFAULT_CATEGORIES);
+  const departments = cleanList(body.departments, DEFAULT_DEPARTMENTS);
+  const toolCategories = cleanList(body.toolCategories, DEFAULT_TOOL_CATEGORIES);
+
+  if (categories.length === 0 || departments.length === 0 || toolCategories.length === 0) {
+    return { ok: false, error: 'กรุณาระบุอย่างน้อย 1 รายการในแต่ละหมวดหมู่และแผนก' };
+  }
+
+  const updates = {
+    categories: categories.join(','),
+    departments: departments.join(','),
+    tool_categories: toolCategories.join(',')
+  };
+
+  const rows = settingsSheet.getDataRange().getValues();
+  const foundKeys = {};
+  for (let i = 1; i < rows.length; i++) {
+    const key = String(rows[i][0] || '').trim();
+    if (Object.prototype.hasOwnProperty.call(updates, key)) {
+      settingsSheet.getRange(i + 1, 2).setValue(updates[key]);
+      foundKeys[key] = true;
+    }
+  }
+
+  const keys = Object.keys(updates);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (!foundKeys[k]) {
+      settingsSheet.appendRow([k, updates[k]]);
+    }
+  }
+
+  return {
+    ok: true,
+    categories,
+    departments,
+    toolCategories
   };
 }
 
@@ -547,7 +746,7 @@ function readToolsList_(toolsSheet) {
       borrower: String(r[6] || '').trim(),
       borrowerDept: String(r[7] || '').trim(),
       borrowedAt: r[8] ? String(r[8]) : '',
-      dueDate: r[9] ? String(r[9]) : '',
+      dueDate: r[9] ? formatDateOnly_(r[9]) : '',
       note: String(r[10] || '').trim(),
       photo: String(r[11] || ''),
       updatedAt: r[12] ? String(r[12]) : ''
@@ -571,8 +770,9 @@ function readToolLogsList_(toolLogsSheet) {
       toolName: String(r[4]),
       actor: String(r[5] || ''),
       department: String(r[6] || ''),
-      dueDate: String(r[7] || ''),
-      note: String(r[8] || '')
+      dueDate: r[7] ? formatDateOnly_(r[7]) : '',
+      note: String(r[8] || ''),
+      signature: String(r[9] || '')
     });
   }
   return list;
@@ -680,10 +880,12 @@ function borrowTool_(body) {
   const toolId = String(body.toolId || '').trim().toUpperCase();
   const borrower = String(body.borrower || '').trim();
   const department = String(body.department || '').trim();
-  const dueDate = String(body.dueDate || '').trim();
+  const dueDate = formatDateOnly_(body.dueDate || '');
   const note = String(body.note || '').trim();
+  const signature = String(body.signature || '');
 
   if (!borrower) return { ok: false, error: 'กรุณาระบุชื่อผู้ยืม' };
+  if (signature.length > 48000) return { ok: false, error: 'ขนาดไฟล์ลายเซ็นใหญ่เกินกำหนด' };
 
   const rows = toolsSheet.getDataRange().getValues();
   for (let i = 1; i < rows.length; i++) {
@@ -705,7 +907,7 @@ function borrowTool_(body) {
       toolsSheet.getRange(i + 1, 13).setValue(nowIso);
       toolLogsSheet.appendRow([
         'TL-' + Date.now(), nowIso, 'BORROW', toolId, toolName,
-        borrower, department, dueDate, note
+        borrower, department, dueDate, note, signature
       ]);
       return {
         ok: true,
@@ -741,7 +943,7 @@ function returnTool_(body) {
       toolsSheet.getRange(i + 1, 13).setValue(nowIso);
       toolLogsSheet.appendRow([
         'TL-' + Date.now(), nowIso, 'RETURN', toolId, toolName,
-        actor || prevBorrower, prevDept, '', note
+        actor || prevBorrower, prevDept, '', note, ''
       ]);
       return {
         ok: true,
@@ -794,7 +996,7 @@ function generateNextSku_(rows) {
   return 'OFF-' + next;
 }
 
-function upsertItem_(body) {
+function upsertItem_(body, session) {
   const { itemsSheet, txSheet } = setupSheets();
   const rows = itemsSheet.getDataRange().getValues();
   const isEdit = Boolean(body.isEdit);
@@ -808,6 +1010,7 @@ function upsertItem_(body) {
   const minStock = Math.max(0, Number(body.minStock || 0));
   const location = String(body.location || '').trim();
   const note = String(body.note || '').trim();
+  const expiryDate = formatDateOnly_(body.expiryDate || '');
   const actor = String(body.actor || 'ผู้ดูแลคลัง').trim();
   const nowIso = new Date().toISOString();
 
@@ -838,12 +1041,12 @@ function upsertItem_(body) {
 
   if (existingRowIndex > 0 && isEdit) {
     const currentQty = Number(rows[existingRowIndex - 1][4] || 0);
-    itemsSheet.getRange(existingRowIndex, 1, 1, 10).setValues([[
-      sku, name, category, unit, currentQty, minStock, location, note, nowIso, true
+    itemsSheet.getRange(existingRowIndex, 1, 1, 11).setValues([[
+      sku, name, category, unit, currentQty, minStock, location, note, nowIso, true, expiryDate
     ]]);
   } else if (existingRowIndex > 0 && !isEdit) {
-    itemsSheet.getRange(existingRowIndex, 1, 1, 10).setValues([[
-      sku, name, category, unit, qty, minStock, location, note, nowIso, true
+    itemsSheet.getRange(existingRowIndex, 1, 1, 11).setValues([[
+      sku, name, category, unit, qty, minStock, location, note, nowIso, true, expiryDate
     ]]);
     if (qty > 0) {
       txSheet.appendRow([
@@ -852,7 +1055,7 @@ function upsertItem_(body) {
     }
   } else {
     itemsSheet.appendRow([
-      sku, name, category, unit, qty, minStock, location, note, nowIso, true
+      sku, name, category, unit, qty, minStock, location, note, nowIso, true, expiryDate
     ]);
     if (qty > 0) {
       txSheet.appendRow([
@@ -861,23 +1064,23 @@ function upsertItem_(body) {
     }
   }
 
-  return getBootstrapData_();
+  return getBootstrapData_(session);
 }
 
-function deleteItem_(body) {
+function deleteItem_(body, session) {
   const { itemsSheet } = setupSheets();
   const sku = String(body.sku || '').trim().toUpperCase();
   const rows = itemsSheet.getDataRange().getValues();
   for (let i = 1; i < rows.length; i++) {
     if (String(rows[i][0] || '').trim().toUpperCase() === sku) {
       itemsSheet.getRange(i + 1, 9, 1, 2).setValues([[new Date().toISOString(), false]]);
-      return getBootstrapData_();
+      return getBootstrapData_(session);
     }
   }
   return { ok: false, error: 'ไม่พบสินค้า ' + sku };
 }
 
-function recordTransaction_(body) {
+function recordTransaction_(body, session) {
   const { itemsSheet, txSheet } = setupSheets();
   const type = String(body.type || '').toUpperCase(); // IN, OUT, ADJUST
   if (['IN', 'OUT', 'ADJUST'].indexOf(type) === -1) {
@@ -983,5 +1186,131 @@ function recordTransaction_(body) {
     txSheet.getRange(txSheet.getLastRow() + 1, 1, txRows.length, 12).setValues(txRows);
   }
 
-  return getBootstrapData_();
+  return getBootstrapData_(session);
+}
+
+/**
+ * Daily email alert helper.
+ * Attach a Time-driven Trigger (e.g. Daily 08:00-09:00) in Apps Script Triggers
+ * to notify the script owner about low-stock items, expiring items, and overdue tools.
+ */
+function sendDailyStockAlertEmail() {
+  const { itemsSheet, toolsSheet } = setupSheets();
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, 'Asia/Bangkok', 'yyyy-MM-dd');
+  const in30DaysStr = Utilities.formatDate(
+    new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+    'Asia/Bangkok',
+    'yyyy-MM-dd'
+  );
+
+  const itemRows = itemsSheet.getDataRange().getValues();
+  const lowStock = [];
+  const expiringItems = [];
+
+  for (let i = 1; i < itemRows.length; i++) {
+    const row = itemRows[i];
+    if (!row[0]) continue;
+    const active = row[9] === '' ? true : String(row[9]).toUpperCase() !== 'FALSE';
+    if (!active) continue;
+
+    const sku = String(row[0]).trim();
+    const name = String(row[1] || '').trim();
+    const unit = String(row[3] || 'ชิ้น').trim();
+    const qty = Number(row[4] || 0);
+    const minStock = Number(row[5] || 0);
+    const expiryDate = row[10] ? formatDateOnly_(row[10]) : '';
+
+    if (qty <= minStock) {
+      lowStock.push({ sku, name, qty, minStock, unit });
+    }
+    if (expiryDate && expiryDate <= in30DaysStr) {
+      expiringItems.push({
+        sku,
+        name,
+        qty,
+        unit,
+        expiryDate,
+        isExpired: expiryDate < todayStr
+      });
+    }
+  }
+
+  const tools = readToolsList_(toolsSheet);
+  const overdueTools = [];
+  for (let i = 0; i < tools.length; i++) {
+    const t = tools[i];
+    if (t.status === 'BORROWED' && t.dueDate && t.dueDate < todayStr) {
+      overdueTools.push(t);
+    }
+  }
+
+  if (lowStock.length === 0 && expiringItems.length === 0 && overdueTools.length === 0) {
+    return { ok: true, sent: false };
+  }
+
+  const recipient = Session.getEffectiveUser().getEmail();
+  if (!recipient) {
+    return { ok: false, error: 'ไม่พบอีเมลผู้รับ (Effective User)' };
+  }
+
+  const lines = [];
+  lines.push('สรุปรายการแจ้งเตือนคลังอุปกรณ์สำนักงาน ประจำวันที่ ' + todayStr);
+  lines.push('==================================================');
+  lines.push('');
+
+  if (lowStock.length > 0) {
+    lines.push('1. สินค้าสต็อกต่ำ / หมดคลัง (' + lowStock.length + ' รายการ)');
+    for (let i = 0; i < lowStock.length; i++) {
+      const it = lowStock[i];
+      lines.push(
+        '  - [' + it.sku + '] ' + it.name +
+        ' : คงเหลือ ' + it.qty + ' ' + it.unit +
+        ' (ขั้นต่ำ ' + it.minStock + ' ' + it.unit + ')'
+      );
+    }
+    lines.push('');
+  }
+
+  if (expiringItems.length > 0) {
+    lines.push('2. สินค้าหมดอายุ / ใกล้หมดอายุภายใน 30 วัน (' + expiringItems.length + ' รายการ)');
+    for (let i = 0; i < expiringItems.length; i++) {
+      const it = expiringItems[i];
+      const tag = it.isExpired ? '[หมดอายุแล้ว]' : '[ใกล้หมดอายุ]';
+      lines.push(
+        '  - ' + tag + ' [' + it.sku + '] ' + it.name +
+        ' : วันหมดอายุ ' + it.expiryDate +
+        ' (คงเหลือ ' + it.qty + ' ' + it.unit + ')'
+      );
+    }
+    lines.push('');
+  }
+
+  if (overdueTools.length > 0) {
+    lines.push('3. อุปกรณ์ยืม-คืนเกินกำหนดส่งคืน (' + overdueTools.length + ' รายการ)');
+    for (let i = 0; i < overdueTools.length; i++) {
+      const t = overdueTools[i];
+      lines.push(
+        '  - [' + t.toolId + '] ' + t.name +
+        ' : ผู้ยืม ' + (t.borrower || '-') +
+        (t.borrowerDept ? ' (' + t.borrowerDept + ')' : '') +
+        ' | กำหนดคืน ' + t.dueDate
+      );
+    }
+    lines.push('');
+  }
+
+  lines.push('ระบบแจ้งเตือนอัตโนมัติจาก Office Inventory');
+
+  const totalAlerts = lowStock.length + expiringItems.length + overdueTools.length;
+  const subject = '[แจ้งเตือนคลังสินค้า] พบ ' + totalAlerts + ' รายการที่ต้องตรวจสอบ (' + todayStr + ')';
+  MailApp.sendEmail(recipient, subject, lines.join('\n'));
+
+  return {
+    ok: true,
+    sent: true,
+    lowStockCount: lowStock.length,
+    expiringCount: expiringItems.length,
+    overdueCount: overdueTools.length
+  };
 }

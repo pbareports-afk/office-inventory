@@ -9,6 +9,7 @@ const STORAGE_KEYS = {
   localData: 'office_inv_local_data_v1',
   localTools: 'office_inv_local_tools_v1',
   localUsers: 'office_inv_local_users_v1',
+  localSettings: 'office_inv_local_settings_v1',
   sessionUser: 'office_inv_session_user_v1',
   lastActor: 'office_inv_last_actor',
   lastDept: 'office_inv_last_dept'
@@ -22,7 +23,8 @@ const VIEW_TITLES = {
   history: 'ประวัติรายการ',
   alerts: 'ใกล้หมดสต็อก',
   reports: 'สรุปตามช่วงวันที่',
-  users: 'จัดการผู้ใช้งาน'
+  users: 'จัดการผู้ใช้งาน',
+  'admin-settings': 'ตั้งค่าหมวดหมู่และแผนก'
 };
 
 const DEFAULT_CATEGORIES = [
@@ -44,11 +46,20 @@ const DEFAULT_DEPARTMENTS = [
   'ผู้บริหาร'
 ];
 
+const DEFAULT_TOOL_CATEGORIES = [
+  'เครื่องมือช่าง',
+  'อุปกรณ์ไอทีและโสตทัศนูปกรณ์',
+  'อุปกรณ์สำนักงานส่วนกลาง',
+  'อุปกรณ์ถ่ายภาพและเสียง',
+  'อื่นๆ'
+];
+
 const PAGE_SIZE = 10;
 const SESSION_TTL_MS = 15 * 24 * 60 * 60 * 1000; // 15 days
 
 const state = {
   currentUser: null,
+  authToken: '',
   items: [],
   transactions: [],
   users: [],
@@ -58,6 +69,7 @@ const state = {
   reportRange: { startDate: '', endDate: '' },
   categories: [...DEFAULT_CATEGORIES],
   departments: [...DEFAULT_DEPARTMENTS],
+  toolCategories: [...DEFAULT_TOOL_CATEGORIES],
   activeView: 'dashboard',
   toolsSubtab: 'list',
   txMode: 'OUT', // OUT | IN | ADJUST
@@ -82,8 +94,49 @@ let sigCtx = null;
 let sigDrawing = false;
 let sigHasInk = false;
 
+// Borrow Signature Pad state
+let borrowSigCanvas = null;
+let borrowSigCtx = null;
+let borrowSigDrawing = false;
+let borrowSigHasInk = false;
+
 // ---------- DOM & Format Helpers ----------
 const $ = (id) => document.getElementById(id);
+
+function isAdminUser() {
+  return Boolean(state.currentUser && state.currentUser.role === 'ADMIN');
+}
+
+function getDaysUntil(dateStr) {
+  if (!dateStr) return null;
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dateStr).trim());
+  let target;
+  if (m) {
+    target = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  } else {
+    target = new Date(dateStr);
+    if (isNaN(target.getTime())) return null;
+    target.setHours(0, 0, 0, 0);
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return Math.round((target.getTime() - today.getTime()) / (24 * 60 * 60 * 1000));
+}
+
+function isToolOverdue(tool) {
+  if (!tool || tool.status !== 'BORROWED' || !tool.dueDate) return false;
+  const days = getDaysUntil(tool.dueDate);
+  return days !== null && days < 0;
+}
+
+function getExpiryStatus(item) {
+  if (!item || !item.expiryDate) return '';
+  const days = getDaysUntil(item.expiryDate);
+  if (days === null) return '';
+  if (days < 0) return 'expired';
+  if (days <= 30) return 'expiring';
+  return '';
+}
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -206,6 +259,33 @@ function writeLocalUsers(users) {
   localStorage.setItem(STORAGE_KEYS.localUsers, JSON.stringify(users));
 }
 
+function readLocalSettings() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.localSettings);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        categories: Array.isArray(parsed.categories) && parsed.categories.length ? parsed.categories : [...DEFAULT_CATEGORIES],
+        departments: Array.isArray(parsed.departments) && parsed.departments.length ? parsed.departments : [...DEFAULT_DEPARTMENTS],
+        toolCategories: Array.isArray(parsed.toolCategories) && parsed.toolCategories.length ? parsed.toolCategories : [...DEFAULT_TOOL_CATEGORIES]
+      };
+    }
+  } catch (_) {}
+  return {
+    categories: [...DEFAULT_CATEGORIES],
+    departments: [...DEFAULT_DEPARTMENTS],
+    toolCategories: [...DEFAULT_TOOL_CATEGORIES]
+  };
+}
+
+function writeLocalSettings({ categories, departments, toolCategories }) {
+  localStorage.setItem(STORAGE_KEYS.localSettings, JSON.stringify({
+    categories,
+    departments,
+    toolCategories
+  }));
+}
+
 function seedSampleLocalData() {
   const now = new Date().toISOString();
   const sampleItems = [
@@ -280,14 +360,32 @@ function isSheetsConnected() {
   return Boolean(state.gasUrl && state.gasUrl.trim());
 }
 
+function handleAuthExpired() {
+  state.currentUser = null;
+  state.authToken = '';
+  state.slip = [];
+  localStorage.removeItem(STORAGE_KEYS.sessionUser);
+  sessionStorage.removeItem(STORAGE_KEYS.sessionUser);
+  clearSignaturePad();
+  clearBorrowSignaturePad();
+  closeMobileDrawer(false);
+  renderAuthState();
+  showToast('เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่', true);
+  if ($('loginUsername')) $('loginUsername').focus();
+}
+
 async function postToGas(payload) {
   const res = await fetch(state.gasUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ ...payload, pin: state.gasPin || '' })
+    body: JSON.stringify({ ...payload, pin: state.gasPin || '', token: state.authToken || '' })
   });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const data = await res.json();
+  if (data.authExpired === true) {
+    handleAuthExpired();
+    throw new Error('เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่');
+  }
   if (!data.ok) throw new Error(data.error || 'ดำเนินการไม่สำเร็จ');
   return data;
 }
@@ -295,7 +393,7 @@ async function postToGas(payload) {
 async function apiLogin(username, password) {
   if (isSheetsConnected()) {
     const data = await postToGas({ action: 'login', username, password });
-    return data.user;
+    return { user: data.user, token: data.token || '' };
   }
 
   const users = readLocalUsers();
@@ -303,12 +401,13 @@ async function apiLogin(username, password) {
   const found = users.find(u => u.username.toLowerCase() === uname);
   if (!found) throw new Error('ไม่พบชื่อผู้ใช้นี้ในระบบ');
   if (found.password !== password) throw new Error('รหัสผ่านไม่ถูกต้อง');
-  return {
+  const user = {
     username: found.username,
     fullName: found.fullName,
     department: found.department,
     role: found.role
   };
+  return { user, token: 'local-' + found.username };
 }
 
 async function apiChangePassword({ username, currentPassword, newPassword }) {
@@ -337,13 +436,15 @@ async function fetchBootstrap() {
   if (!isSheetsConnected()) {
     const local = readLocalStore();
     const localTools = readLocalToolsStore();
+    const localSettings = readLocalSettings();
     state.items = local.items;
     state.transactions = local.transactions;
     state.tools = localTools.tools;
     state.toolLogs = localTools.toolLogs;
     state.users = readLocalUsers().map(({ password, ...rest }) => rest);
-    state.categories = [...DEFAULT_CATEGORIES];
-    state.departments = [...DEFAULT_DEPARTMENTS];
+    state.categories = [...localSettings.categories];
+    state.departments = [...localSettings.departments];
+    state.toolCategories = [...localSettings.toolCategories];
     state.lastSync = new Date().toISOString();
     renderAll();
     if (state.activeView === 'reports') loadReportForRange();
@@ -355,10 +456,15 @@ async function fetchBootstrap() {
     const url = new URL(state.gasUrl);
     url.searchParams.set('action', 'getBootstrap');
     if (state.gasPin) url.searchParams.set('pin', state.gasPin);
+    if (state.authToken) url.searchParams.set('token', state.authToken);
 
     const res = await fetch(url.toString(), { method: 'GET' });
     if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
+    if (data.authExpired === true) {
+      handleAuthExpired();
+      return;
+    }
     if (!data.ok) throw new Error(data.error || 'ไม่สามารถดึงข้อมูลจาก Google Sheets ได้');
 
     state.items = data.items || [];
@@ -367,9 +473,16 @@ async function fetchBootstrap() {
     state.tools = data.tools || [];
     state.toolLogs = data.toolLogs || [];
     if (Array.isArray(data.categories) && data.categories.length) {
-      state.categories = Array.from(new Set([...data.categories, ...DEFAULT_CATEGORIES]));
+      state.categories = data.categories;
     }
-    if (Array.isArray(data.departments) && data.departments.length) state.departments = data.departments;
+    if (Array.isArray(data.departments) && data.departments.length) {
+      state.departments = data.departments;
+    }
+    if (Array.isArray(data.toolCategories) && data.toolCategories.length) {
+      state.toolCategories = Array.from(new Set([...data.toolCategories]));
+    } else {
+      state.toolCategories = [...DEFAULT_TOOL_CATEGORIES];
+    }
     state.lastSync = data.serverTime || new Date().toISOString();
     renderAll();
     if (state.activeView === 'reports') loadReportForRange();
@@ -378,6 +491,39 @@ async function fetchBootstrap() {
   } finally {
     setLoading(false);
   }
+}
+
+async function apiSaveSettings({ categories, departments, toolCategories }) {
+  if (isSheetsConnected()) {
+    setLoading(true);
+    try {
+      const data = await postToGas({
+        action: 'saveSettings',
+        categories,
+        departments,
+        toolCategories
+      });
+      state.categories = Array.isArray(data.categories) && data.categories.length ? data.categories : categories;
+      state.departments = Array.isArray(data.departments) && data.departments.length ? data.departments : departments;
+      state.toolCategories = Array.isArray(data.toolCategories) && data.toolCategories.length ? data.toolCategories : toolCategories;
+      renderSelectOptions();
+      renderAdminSettingsView();
+    } finally {
+      setLoading(false);
+    }
+    return;
+  }
+
+  state.categories = [...categories];
+  state.departments = [...departments];
+  state.toolCategories = [...toolCategories];
+  writeLocalSettings({
+    categories: state.categories,
+    departments: state.departments,
+    toolCategories: state.toolCategories
+  });
+  renderSelectOptions();
+  renderAdminSettingsView();
 }
 
 function readLocalToolsStore() {
@@ -595,7 +741,8 @@ async function apiBorrowTool(payload) {
     actor: payload.borrower,
     department: payload.department,
     dueDate: payload.dueDate || '',
-    note: payload.note || ''
+    note: payload.note || '',
+    signature: payload.signature || ''
   });
   writeLocalToolsStore(state.tools, state.toolLogs);
   renderAll();
@@ -789,6 +936,7 @@ async function apiUpsertItem(payload) {
       unit: payload.unit,
       minStock: Number(payload.minStock || 0),
       location: payload.location,
+      expiryDate: payload.expiryDate || '',
       note: payload.note,
       updatedAt: now
     };
@@ -805,6 +953,7 @@ async function apiUpsertItem(payload) {
       qty: initQty,
       minStock: Number(payload.minStock || 0),
       location: payload.location,
+      expiryDate: payload.expiryDate || '',
       note: payload.note,
       updatedAt: now
     });
@@ -987,6 +1136,80 @@ function exportSignatureDataUrl() {
   return tmp.toDataURL('image/png');
 }
 
+function initBorrowSignaturePad() {
+  borrowSigCanvas = $('borrowSignatureCanvas');
+  if (!borrowSigCanvas) return;
+  borrowSigCtx = borrowSigCanvas.getContext('2d');
+  borrowSigCtx.lineWidth = 2.4;
+  borrowSigCtx.lineCap = 'round';
+  borrowSigCtx.lineJoin = 'round';
+  borrowSigCtx.strokeStyle = '#181A18';
+
+  const getPoint = (e) => {
+    const rect = borrowSigCanvas.getBoundingClientRect();
+    const scaleX = borrowSigCanvas.width / rect.width;
+    const scaleY = borrowSigCanvas.height / rect.height;
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY
+    };
+  };
+
+  borrowSigCanvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    borrowSigCanvas.setPointerCapture(e.pointerId);
+    borrowSigDrawing = true;
+    const pt = getPoint(e);
+    borrowSigCtx.beginPath();
+    borrowSigCtx.moveTo(pt.x, pt.y);
+    borrowSigCtx.lineTo(pt.x + 0.1, pt.y + 0.1);
+    borrowSigCtx.stroke();
+    borrowSigHasInk = true;
+    if ($('borrowSigStatus')) {
+      $('borrowSigStatus').textContent = 'เซ็นลายเซ็นเรียบร้อยแล้ว (กดล้างลายเซ็นหากต้องการเซ็นใหม่)';
+    }
+  });
+
+  borrowSigCanvas.addEventListener('pointermove', (e) => {
+    if (!borrowSigDrawing) return;
+    e.preventDefault();
+    const pt = getPoint(e);
+    borrowSigCtx.lineTo(pt.x, pt.y);
+    borrowSigCtx.stroke();
+  });
+
+  const endDraw = () => {
+    if (!borrowSigDrawing) return;
+    borrowSigDrawing = false;
+    borrowSigCtx.closePath();
+  };
+
+  borrowSigCanvas.addEventListener('pointerup', endDraw);
+  borrowSigCanvas.addEventListener('pointercancel', endDraw);
+  borrowSigCanvas.addEventListener('pointerleave', endDraw);
+}
+
+function clearBorrowSignaturePad() {
+  if (!borrowSigCtx || !borrowSigCanvas) return;
+  borrowSigCtx.clearRect(0, 0, borrowSigCanvas.width, borrowSigCanvas.height);
+  borrowSigHasInk = false;
+  if ($('borrowSigStatus')) {
+    $('borrowSigStatus').textContent = 'ใช้นิ้วหรือเมาส์เซ็นชื่อลงในกรอบด้านบนก่อนยืนยันการยืม';
+  }
+}
+
+function exportBorrowSignatureDataUrl() {
+  if (!borrowSigHasInk || !borrowSigCanvas) return '';
+  const tmp = document.createElement('canvas');
+  tmp.width = 360;
+  tmp.height = 104;
+  const tctx = tmp.getContext('2d');
+  tctx.fillStyle = '#FFFFFF';
+  tctx.fillRect(0, 0, tmp.width, tmp.height);
+  tctx.drawImage(borrowSigCanvas, 0, 0, tmp.width, tmp.height);
+  return tmp.toDataURL('image/png');
+}
+
 // ---------- Date-Range Summary Reports ----------
 function setReportPreset(preset) {
   const now = new Date();
@@ -1024,8 +1247,13 @@ async function loadReportForRange() {
       if (startDate) url.searchParams.set('startDate', startDate);
       if (endDate) url.searchParams.set('endDate', endDate);
       if (state.gasPin) url.searchParams.set('pin', state.gasPin);
+      if (state.authToken) url.searchParams.set('token', state.authToken);
       const res = await fetch(url.toString());
       const data = await res.json();
+      if (data.authExpired === true) {
+        handleAuthExpired();
+        return;
+      }
       if (!data.ok) throw new Error(data.error || 'ดึงข้อมูลสรุปไม่สำเร็จ');
       state.reportTx = data.transactions || [];
     } catch (err) {
@@ -1134,7 +1362,7 @@ function renderAuthState() {
   if (!loggedIn) return;
 
   const u = state.currentUser;
-  const isAdmin = u.role === 'ADMIN';
+  const isAdmin = isAdminUser();
   $('adminNavGroup').hidden = !isAdmin;
   $('changePwdBtn').hidden = !isAdmin;
   const connBtn = $('connStatusBtn');
@@ -1143,6 +1371,15 @@ function renderAuthState() {
   $('sidebarUserName').textContent = u.fullName || u.username;
   $('sidebarUserRole').textContent = (isAdmin ? 'ผู้ดูแลระบบ' : 'พนักงาน') + (u.department ? ' | ' + u.department : '');
   $('sidebarUserInitials').textContent = (u.username || 'US').slice(0, 2).toUpperCase();
+
+  ['adjustModeBtn', 'addItemBtn', 'emptyAddItemBtn', 'dashAddItemBtn', 'addToolBtn', 'emptyAddToolBtn'].forEach(id => {
+    const el = $(id);
+    if (el) el.hidden = !isAdmin;
+  });
+
+  if (!isAdmin && state.txMode === 'ADJUST') {
+    setTxMode('OUT');
+  }
 
   if (!$('txActor').value) {
     $('txActor').value = u.fullName || u.username;
@@ -1173,23 +1410,42 @@ function renderSummary() {
   const totalUnits = state.items.reduce((acc, i) => acc + Number(i.qty || 0), 0);
   const lowItems = state.items.filter(i => Number(i.qty) <= Number(i.minStock));
   const todayTx = state.transactions.filter(t => isSameLocalDay(t.timestamp)).length;
+  const borrowedTools = state.tools.filter(t => t.status === 'BORROWED');
+  const overdueTools = borrowedTools.filter(isToolOverdue);
+  const expiringItems = state.items.filter(i => getExpiryStatus(i) !== '');
 
   $('statTotalSkus').textContent = totalSkus.toLocaleString('th-TH');
   $('statTotalUnits').textContent = totalUnits.toLocaleString('th-TH');
   $('statLowCount').textContent = lowItems.length.toLocaleString('th-TH');
   $('statTodayTx').textContent = todayTx.toLocaleString('th-TH');
 
+  if ($('statBorrowedTools')) {
+    $('statBorrowedTools').textContent = overdueTools.length > 0
+      ? `${borrowedTools.length.toLocaleString('th-TH')} / ${overdueTools.length.toLocaleString('th-TH')}`
+      : borrowedTools.length.toLocaleString('th-TH');
+  }
+  if ($('statBorrowedCard')) {
+    $('statBorrowedCard').classList.toggle('is-alert', overdueTools.length > 0);
+  }
+  if ($('statExpiringCount')) {
+    $('statExpiringCount').textContent = expiringItems.length.toLocaleString('th-TH');
+  }
+  if ($('statExpiringCard')) {
+    $('statExpiringCard').classList.toggle('is-alert', expiringItems.length > 0);
+  }
+
   $('statLowCard').classList.toggle('is-alert', lowItems.length > 0);
   $('navItemsCount').textContent = totalSkus;
   $('navToolsCount').textContent = state.tools.length;
   $('navUsersCount').textContent = state.users.length;
+  const totalAlerts = lowItems.length + expiringItems.length;
   const navLow = $('navLowCount');
-  navLow.textContent = lowItems.length;
-  navLow.classList.toggle('has-alert', lowItems.length > 0);
+  navLow.textContent = totalAlerts;
+  navLow.classList.toggle('has-alert', totalAlerts > 0);
 
   const mobLow = $('mobileLowCount');
-  mobLow.textContent = lowItems.length;
-  mobLow.hidden = lowItems.length === 0;
+  mobLow.textContent = totalAlerts;
+  mobLow.hidden = totalAlerts === 0;
 }
 
 function renderSelectOptions() {
@@ -1222,19 +1478,31 @@ function renderSelectOptions() {
   if (currentItemCat && state.categories.includes(currentItemCat)) {
     itemCat.value = currentItemCat;
   }
+
+  const toolCat = $('toolCategoryInput');
+  if (toolCat) {
+    const currentToolCat = toolCat.value;
+    toolCat.innerHTML = state.toolCategories
+      .map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`)
+      .join('');
+    if (currentToolCat && state.toolCategories.includes(currentToolCat)) {
+      toolCat.value = currentToolCat;
+    }
+  }
 }
 
 function renderDashboardPanels() {
+  const isAdmin = isAdminUser();
   const lowItems = state.items.filter(i => Number(i.qty) <= Number(i.minStock));
   const lowList = $('dashLowList');
   if (state.items.length === 0) {
     lowList.innerHTML = `
       <li class="state-box">
         <h3>คลังสินค้ายังว่างอยู่</h3>
-        <p>เริ่มเพิ่มสินค้าพร้อมสแกนบาร์โค้ด หรือเติมข้อมูลตัวอย่างเพื่อทดลองใช้งาน</p>
+        <p>${isAdmin ? 'เริ่มเพิ่มสินค้าพร้อมสแกนบาร์โค้ด หรือเติมข้อมูลตัวอย่างเพื่อทดลองใช้งาน' : 'ยังไม่มีสินค้าในคลัง กรุณาติดต่อผู้ดูแลระบบ'}</p>
         <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
-          <button type="button" class="btn btn-primary" data-action="open-add-item">เพิ่มสินค้าใหม่</button>
-          ${!isSheetsConnected() ? '<button type="button" class="btn" data-action="seed-sample">เติมตัวอย่าง 3 รายการ</button>' : ''}
+          ${isAdmin ? '<button type="button" class="btn btn-primary" data-action="open-add-item">เพิ่มสินค้าใหม่</button>' : ''}
+          ${!isSheetsConnected() && isAdmin ? '<button type="button" class="btn" data-action="seed-sample">เติมตัวอย่าง 3 รายการ</button>' : ''}
         </div>
       </li>
     `;
@@ -1250,6 +1518,40 @@ function renderDashboardPanels() {
         <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้า</button>
       </li>
     `).join('');
+  }
+
+  const borrowedList = $('dashBorrowedList');
+  if (borrowedList) {
+    const borrowedTools = state.tools
+      .filter(t => t.status === 'BORROWED')
+      .sort((a, b) => {
+        const aOver = isToolOverdue(a) ? 0 : 1;
+        const bOver = isToolOverdue(b) ? 0 : 1;
+        if (aOver !== bOver) return aOver - bOver;
+        return String(a.dueDate || '9999-99-99').localeCompare(String(b.dueDate || '9999-99-99'));
+      });
+
+    if (borrowedTools.length === 0) {
+      borrowedList.innerHTML = `<li class="field-hint">ไม่มีอุปกรณ์ที่กำลังถูกยืมอยู่ในขณะนี้</li>`;
+    } else {
+      borrowedList.innerHTML = borrowedTools.map(t => {
+        const overdue = isToolOverdue(t);
+        return `
+          <li class="alert-row">
+            <div>
+              <div>
+                <strong>${escapeHtml(t.name)}</strong>
+                ${overdue ? ' <span class="chip chip-overdue">เกินกำหนดคืน</span>' : ''}
+              </div>
+              <div class="lookup-meta">
+                <span class="mono">${escapeHtml(t.toolId)}</span> | ผู้ยืม: ${escapeHtml(t.borrower || '-')} (${escapeHtml(t.borrowerDept || '-')})${t.dueDate ? ` | กำหนดคืน: <span class="mono">${escapeHtml(t.dueDate)}</span>` : ''}
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-out" data-return-tool="${escapeHtml(t.toolId)}">รับคืน</button>
+          </li>
+        `;
+      }).join('');
+    }
   }
 
   const recentList = $('dashRecentList');
@@ -1282,7 +1584,7 @@ function renderSlip() {
         <p>${state.items.length === 0
           ? 'คลังสินค้ายังว่างอยู่ กดเพิ่มสินค้าใหม่แล้วสแกนบาร์โค้ดจากตัวสินค้าจริงได้เลย'
           : 'สแกนบาร์โค้ดจากตัวสินค้า หรือพิมพ์ค้นหาสินค้าด้านบนเพื่อเพิ่มรายการ'}</p>
-        ${state.items.length === 0 ? `
+        ${state.items.length === 0 && isAdminUser() ? `
           <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
             <button type="button" class="btn btn-primary" data-action="open-add-item">เพิ่มสินค้าใหม่</button>
             ${!isSheetsConnected() ? '<button type="button" class="btn" data-action="seed-sample">เติมตัวอย่าง 3 รายการ</button>' : ''}
@@ -1387,13 +1689,25 @@ function renderItemsView() {
   if (state.itemsPage < 1) state.itemsPage = 1;
   const pageSlice = filtered.slice((state.itemsPage - 1) * PAGE_SIZE, state.itemsPage * PAGE_SIZE);
 
+  const isAdmin = isAdminUser();
+
   $('itemsTableBody').innerHTML = pageSlice.map(item => {
     const isLow = Number(item.qty) <= Number(item.minStock);
+    const expStatus = getExpiryStatus(item);
+    const expChip = expStatus === 'expired'
+      ? ' <span class="chip chip-overdue">หมดอายุแล้ว</span>'
+      : expStatus === 'expiring'
+        ? ' <span class="chip chip-expiring">ใกล้หมดอายุ</span>'
+        : '';
+    const expLine = item.expiryDate
+      ? `<div class="lookup-meta">หมดอายุ: <span class="mono">${escapeHtml(item.expiryDate)}</span>${expChip}</div>`
+      : '';
     return `
       <tr>
         <td class="mono" style="font-weight:700;">${escapeHtml(item.sku)}</td>
         <td>
           <strong>${escapeHtml(item.name)}</strong>
+          ${expLine}
           ${item.note ? `<div class="lookup-meta">${escapeHtml(item.note)}</div>` : ''}
         </td>
         <td>${escapeHtml(item.category || '-')}</td>
@@ -1405,8 +1719,8 @@ function renderItemsView() {
           <div class="row-actions">
             <button type="button" class="btn btn-sm btn-out" data-quick-out="${escapeHtml(item.sku)}">เบิก</button>
             <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับ</button>
-            <button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>
-            <button type="button" class="btn btn-sm btn-danger" data-delete-item="${escapeHtml(item.sku)}">ลบ</button>
+            ${isAdmin ? `<button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>` : ''}
+            ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-delete-item="${escapeHtml(item.sku)}">ลบ</button>` : ''}
           </div>
         </td>
       </tr>
@@ -1415,12 +1729,22 @@ function renderItemsView() {
 
   $('itemsMobileCards').innerHTML = pageSlice.map(item => {
     const isLow = Number(item.qty) <= Number(item.minStock);
+    const expStatus = getExpiryStatus(item);
+    const expChip = expStatus === 'expired'
+      ? ' <span class="chip chip-overdue">หมดอายุแล้ว</span>'
+      : expStatus === 'expiring'
+        ? ' <span class="chip chip-expiring">ใกล้หมดอายุ</span>'
+        : '';
+    const expLine = item.expiryDate
+      ? `<div class="lookup-meta" style="margin-top:4px;">หมดอายุ: <span class="mono">${escapeHtml(item.expiryDate)}</span>${expChip}</div>`
+      : '';
     return `
       <article class="item-card">
         <div class="item-card-top">
           <div>
             <span class="mono lookup-meta">${escapeHtml(item.sku)}</span>
             <h3 style="margin:2px 0 0; font-size:1rem;">${escapeHtml(item.name)}</h3>
+            ${expLine}
           </div>
           <span class="chip ${isLow ? 'chip-low' : 'chip-ok'}">${isLow ? 'ใกล้หมด' : 'ปกติ'}</span>
         </div>
@@ -1433,8 +1757,8 @@ function renderItemsView() {
         <div class="item-card-actions">
           <button type="button" class="btn btn-sm btn-out" data-quick-out="${escapeHtml(item.sku)}">เบิกออก</button>
           <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้า</button>
-          <button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>
-          <button type="button" class="btn btn-sm btn-danger" data-delete-item="${escapeHtml(item.sku)}">ลบ</button>
+          ${isAdmin ? `<button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>` : ''}
+          ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-delete-item="${escapeHtml(item.sku)}">ลบ</button>` : ''}
         </div>
       </article>
     `;
@@ -1543,27 +1867,91 @@ function renderAlertsView() {
         <p>สินค้าทุกรายการในคลังมียอดคงเหลือสูงกว่าจุดสั่งซื้อขั้นต่ำ</p>
       </div>
     `;
-    return;
+  } else {
+    box.innerHTML = `
+      <ul class="alert-list">
+        ${lowItems.map(item => {
+          const deficit = Math.max(0, Number(item.minStock) - Number(item.qty));
+          return `
+            <li class="alert-row">
+              <div>
+                <strong>${escapeHtml(item.name)}</strong>
+                <div class="lookup-meta">
+                  <span class="mono">${escapeHtml(item.sku)}</span> | คงเหลือ <strong>${item.qty}</strong> ${escapeHtml(item.unit)} (ขั้นต่ำ ${item.minStock}, ควรเติมอย่างน้อย ${Math.max(1, deficit)} ${escapeHtml(item.unit)})
+                </div>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้าทันที</button>
+            </li>
+          `;
+        }).join('')}
+      </ul>
+    `;
   }
 
-  box.innerHTML = `
-    <ul class="alert-list">
-      ${lowItems.map(item => {
-        const deficit = Math.max(0, Number(item.minStock) - Number(item.qty));
-        return `
-          <li class="alert-row">
-            <div>
-              <strong>${escapeHtml(item.name)}</strong>
-              <div class="lookup-meta">
-                <span class="mono">${escapeHtml(item.sku)}</span> | คงเหลือ <strong>${item.qty}</strong> ${escapeHtml(item.unit)} (ขั้นต่ำ ${item.minStock}, ควรเติมอย่างน้อย ${Math.max(1, deficit)} ${escapeHtml(item.unit)})
+  const expBox = $('expiringContainer');
+  if (!expBox) return;
+
+  const expiringItems = state.items
+    .filter(i => getExpiryStatus(i) !== '')
+    .sort((a, b) => (getDaysUntil(a.expiryDate) ?? 9999) - (getDaysUntil(b.expiryDate) ?? 9999));
+
+  if (expiringItems.length === 0) {
+    expBox.innerHTML = `
+      <div class="state-box">
+        <h3>ไม่มีสินค้าใกล้หมดอายุภายใน 30 วัน</h3>
+        <p>สินค้าที่ระบุวันหมดอายุทั้งหมดยังอยู่ในระยะเวลาที่ใช้งานได้</p>
+      </div>
+    `;
+  } else {
+    expBox.innerHTML = `
+      <ul class="alert-list">
+        ${expiringItems.map(item => {
+          const days = getDaysUntil(item.expiryDate);
+          const isExpired = days !== null && days < 0;
+          const dayLabel = isExpired
+            ? `หมดอายุแล้ว ${Math.abs(days)} วัน`
+            : days === 0
+              ? 'หมดอายุวันนี้'
+              : `เหลืออีก ${days} วัน`;
+          return `
+            <li class="alert-row">
+              <div>
+                <div>
+                  <strong>${escapeHtml(item.name)}</strong>
+                  <span class="chip ${isExpired ? 'chip-overdue' : 'chip-expiring'}">${isExpired ? 'หมดอายุแล้ว' : 'ใกล้หมดอายุ'}</span>
+                </div>
+                <div class="lookup-meta">
+                  <span class="mono">${escapeHtml(item.sku)}</span> | วันหมดอายุ: <span class="mono">${escapeHtml(item.expiryDate)}</span> (${dayLabel}) | คงเหลือ <strong>${item.qty}</strong> ${escapeHtml(item.unit)}
+                </div>
               </div>
-            </div>
-            <button type="button" class="btn btn-sm btn-primary" data-quick-in="${escapeHtml(item.sku)}">รับเข้าทันที</button>
-          </li>
-        `;
-      }).join('')}
-    </ul>
-  `;
+              ${isAdminUser() ? `<button type="button" class="btn btn-sm" data-edit-item="${escapeHtml(item.sku)}">แก้ไข</button>` : ''}
+            </li>
+          `;
+        }).join('')}
+      </ul>
+    `;
+  }
+}
+
+function renderTagList(containerId, list, tagType) {
+  const el = $(containerId);
+  if (!el) return;
+  if (!list || list.length === 0) {
+    el.innerHTML = '<span class="field-hint">ยังไม่มีรายการ</span>';
+    return;
+  }
+  el.innerHTML = list.map(val => `
+    <span class="tag-chip">
+      <span>${escapeHtml(val)}</span>
+      <button type="button" class="tag-remove-btn" data-remove-tag="${tagType}" data-tag-value="${escapeHtml(val)}" aria-label="ลบ ${escapeHtml(val)}">&times;</button>
+    </span>
+  `).join('');
+}
+
+function renderAdminSettingsView() {
+  renderTagList('catTagsList', state.categories, 'cat');
+  renderTagList('toolCatTagsList', state.toolCategories, 'toolCat');
+  renderTagList('deptTagsList', state.departments, 'dept');
 }
 
 function renderUsersView() {
@@ -1698,8 +2086,10 @@ function renderToolsView() {
     if (state.toolsPage < 1) state.toolsPage = 1;
     const pageSlice = filtered.slice((state.toolsPage - 1) * PAGE_SIZE, state.toolsPage * PAGE_SIZE);
 
+    const isAdmin = isAdminUser();
     $('toolsGrid').innerHTML = pageSlice.map(t => {
       const isBorrowed = t.status === 'BORROWED';
+      const isOverdue = isToolOverdue(t);
       const photoHtml = t.photo
         ? `<button type="button" class="tool-photo-btn" data-view-tool-photo="${escapeHtml(t.toolId)}" aria-label="กดดูรูปภาพขนาดใหญ่ของ ${escapeHtml(t.name)}">
              <img src="${escapeHtml(t.photo)}" width="320" height="200" alt="รูปอุปกรณ์ ${escapeHtml(t.name)}">
@@ -1720,7 +2110,7 @@ function renderToolsView() {
         : '';
 
       return `
-        <article class="tool-card ${isBorrowed ? 'is-borrowed' : ''}">
+        <article class="tool-card ${isBorrowed ? 'is-borrowed' : ''} ${isOverdue ? 'is-overdue' : ''}">
           <div class="tool-photo-wrap">${photoHtml}</div>
           <div class="tool-card-body">
             <div class="tool-card-head">
@@ -1728,7 +2118,10 @@ function renderToolsView() {
                 <span class="mono lookup-meta">${escapeHtml(t.toolId)}</span>
                 <h3>${escapeHtml(t.name)}</h3>
               </div>
-              <span class="chip ${isBorrowed ? 'chip-out' : 'chip-ok'}">${isBorrowed ? 'ถูกยืมแล้ว' : 'ว่าง (พร้อมยืม)'}</span>
+              <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">
+                <span class="chip ${isBorrowed ? 'chip-out' : 'chip-ok'}">${isBorrowed ? 'ถูกยืมแล้ว' : 'ว่าง (พร้อมยืม)'}</span>
+                ${isOverdue ? '<span class="chip chip-overdue">เกินกำหนดคืน</span>' : ''}
+              </div>
             </div>
             <div class="item-card-meta">
               <span>หมวด: ${escapeHtml(t.category || '-')}</span>
@@ -1743,8 +2136,8 @@ function renderToolsView() {
               ? `<button type="button" class="btn btn-sm btn-out tool-primary-action" data-return-tool="${escapeHtml(t.toolId)}">รับคืนอุปกรณ์</button>`
               : `<button type="button" class="btn btn-sm btn-primary tool-primary-action" data-borrow-tool="${escapeHtml(t.toolId)}">ยืมอุปกรณ์</button>`
             }
-            <button type="button" class="btn btn-sm" data-edit-tool="${escapeHtml(t.toolId)}">แก้ไข</button>
-            <button type="button" class="btn btn-sm btn-danger" data-delete-tool="${escapeHtml(t.toolId)}" ${isBorrowed ? 'disabled title="ต้องรับคืนก่อนจึงจะลบได้"' : ''}>ลบ</button>
+            ${isAdmin ? `<button type="button" class="btn btn-sm" data-edit-tool="${escapeHtml(t.toolId)}">แก้ไข</button>` : ''}
+            ${isAdmin ? `<button type="button" class="btn btn-sm btn-danger" data-delete-tool="${escapeHtml(t.toolId)}" ${isBorrowed ? 'disabled title="ต้องรับคืนก่อนจึงจะลบได้"' : ''}>ลบ</button>` : ''}
           </div>
         </article>
       `;
@@ -1772,6 +2165,9 @@ function renderToolsView() {
 
   $('toolLogsTableBody').innerHTML = logSlice.map(l => {
     const isBorrow = l.action === 'BORROW';
+    const sigBtn = l.signature
+      ? `<button type="button" class="btn btn-sm" data-view-tool-sig="${escapeHtml(l.logId)}">ดูลายเซ็น</button>`
+      : '';
     return `
       <tr>
         <td style="white-space:nowrap;">${formatDateTime(l.timestamp)}</td>
@@ -1785,13 +2181,21 @@ function renderToolsView() {
           <div class="lookup-meta">${escapeHtml(l.department || '-')}</div>
         </td>
         <td class="mono">${escapeHtml(l.dueDate || '-')}</td>
-        <td>${escapeHtml(l.note || '-')}</td>
+        <td>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            ${sigBtn}
+            <span>${escapeHtml(l.note || (sigBtn ? '' : '-'))}</span>
+          </div>
+        </td>
       </tr>
     `;
   }).join('');
 
   $('toolLogsMobileCards').innerHTML = logSlice.map(l => {
     const isBorrow = l.action === 'BORROW';
+    const sigBtn = l.signature
+      ? `<button type="button" class="btn btn-sm" data-view-tool-sig="${escapeHtml(l.logId)}">ดูลายเซ็น</button>`
+      : '';
     return `
       <article class="item-card">
         <div class="item-card-top">
@@ -1807,6 +2211,7 @@ function renderToolsView() {
           ${l.dueDate ? `<span>กำหนดคืน: <strong class="mono">${escapeHtml(l.dueDate)}</strong></span>` : ''}
           ${l.note ? `<span>หมายเหตุ: ${escapeHtml(l.note)}</span>` : ''}
         </div>
+        ${sigBtn ? `<div>${sigBtn}</div>` : ''}
       </article>
     `;
   }).join('');
@@ -1815,7 +2220,9 @@ function renderToolsView() {
 }
 
 function openToolDialog(toolIdToEdit = null) {
+  if (!isAdminUser()) return;
   $('toolForm').reset();
+  renderSelectOptions();
   $('toolPhotoData').value = '';
   $('toolPhotoPreview').innerHTML = '<span class="field-hint">ยังไม่ได้เลือกรูปภาพ</span>';
   $('removeToolPhotoBtn').hidden = true;
@@ -1828,7 +2235,7 @@ function openToolDialog(toolIdToEdit = null) {
     $('toolOriginalId').value = t.toolId;
     $('toolIdInput').value = t.toolId;
     $('toolNameInput').value = t.name;
-    $('toolCategoryInput').value = t.category || 'เครื่องมือช่าง';
+    $('toolCategoryInput').value = t.category || state.toolCategories[0] || 'เครื่องมือช่าง';
     $('toolSerialInput').value = t.serialNo || '';
     $('toolLocationInput').value = t.location || '';
     $('toolNoteInput').value = t.note || '';
@@ -1856,6 +2263,7 @@ function openBorrowDialog(toolId) {
   }
   $('borrowForm').reset();
   renderSelectOptions();
+  clearBorrowSignaturePad();
   $('borrowToolId').value = t.toolId;
   $('borrowToolSummary').textContent = `อุปกรณ์: ${t.name} (${t.toolId})`;
   $('borrowerNameInput').value = (state.currentUser && state.currentUser.fullName) || '';
@@ -1905,6 +2313,7 @@ function renderAll() {
   renderHistoryView();
   renderAlertsView();
   renderUsersView();
+  renderAdminSettingsView();
 }
 
 // ---------- Navigation & Sidebar Drawer ----------
@@ -1921,7 +2330,7 @@ function closeMobileDrawer(returnFocus = false) {
 }
 
 function switchView(viewName) {
-  if ((viewName === 'reports' || viewName === 'users') && (!state.currentUser || state.currentUser.role !== 'ADMIN')) {
+  if ((viewName === 'reports' || viewName === 'users' || viewName === 'admin-settings') && !isAdminUser()) {
     showToast('เมนูนี้สำหรับผู้ดูแลระบบเท่านั้น', true);
     return;
   }
@@ -1944,10 +2353,15 @@ function switchView(viewName) {
     } else {
       loadReportForRange();
     }
+  } else if (viewName === 'admin-settings') {
+    renderAdminSettingsView();
   }
 }
 
 function setTxMode(mode) {
+  if (mode === 'ADJUST' && !isAdminUser()) {
+    mode = 'OUT';
+  }
   state.txMode = mode;
   document.querySelectorAll('.mode-btn').forEach(btn => {
     btn.setAttribute('aria-pressed', String(btn.dataset.mode === mode));
@@ -2084,7 +2498,21 @@ function openSignaturePreview(txId) {
   $('signatureDialog').showModal();
 }
 
+function openToolSignaturePreview(logId) {
+  const log = (state.toolLogs || []).find(l => l.logId === logId);
+  if (!log || !log.signature) return;
+
+  $('sigMetaInfo').innerHTML = `
+    <strong>${escapeHtml(log.toolName)}</strong> (<span class="mono">${escapeHtml(log.toolId)}</span>)<br>
+    ผู้ยืม: <strong>${escapeHtml(log.actor || '-')}</strong> (${escapeHtml(log.department || '-')})${log.dueDate ? ` | กำหนดคืน: <span class="mono">${escapeHtml(log.dueDate)}</span>` : ''}<br>
+    เวลา: ${formatDateTime(log.timestamp)}
+  `;
+  $('sigPreviewImg').src = log.signature;
+  $('signatureDialog').showModal();
+}
+
 function openItemDialog(skuToEdit = null) {
+  if (!isAdminUser()) return;
   const form = $('itemForm');
   form.reset();
   renderSelectOptions();
@@ -2101,6 +2529,7 @@ function openItemDialog(skuToEdit = null) {
     $('itemUnit').value = item.unit || 'ชิ้น';
     $('itemMinStock').value = item.minStock;
     $('itemLocation').value = item.location || '';
+    if ($('itemExpiryDate')) $('itemExpiryDate').value = item.expiryDate || '';
     $('itemNote').value = item.note || '';
     $('itemQtyWrap').hidden = true;
   } else {
@@ -2110,6 +2539,7 @@ function openItemDialog(skuToEdit = null) {
     $('itemQtyWrap').hidden = false;
     $('itemQty').value = 0;
     $('itemMinStock').value = 5;
+    if ($('itemExpiryDate')) $('itemExpiryDate').value = '';
   }
 
   $('itemDialog').showModal();
@@ -2182,10 +2612,12 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = 'กำลังตรวจสอบ...';
     try {
-      const user = await apiLogin(username, password);
+      const { user, token } = await apiLogin(username, password);
       state.currentUser = user;
+      state.authToken = token || '';
       localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify({
         user,
+        token: state.authToken,
         expiresAt: Date.now() + SESSION_TTL_MS
       }));
       $('loginPassword').value = '';
@@ -2204,10 +2636,12 @@ function bindEvents() {
 
   $('logoutBtn').addEventListener('click', () => {
     state.currentUser = null;
+    state.authToken = '';
     state.slip = [];
     localStorage.removeItem(STORAGE_KEYS.sessionUser);
     sessionStorage.removeItem(STORAGE_KEYS.sessionUser);
     clearSignaturePad();
+    clearBorrowSignaturePad();
     closeMobileDrawer(false);
     renderAuthState();
     $('loginUsername').focus();
@@ -2374,6 +2808,9 @@ function bindEvents() {
   });
 
   $('clearSignatureBtn').addEventListener('click', clearSignaturePad);
+  if ($('clearBorrowSigBtn')) {
+    $('clearBorrowSigBtn').addEventListener('click', clearBorrowSignaturePad);
+  }
 
   // Quick scan & autocomplete lookup
   const scanInput = $('quickScanInput');
@@ -2553,6 +2990,7 @@ function bindEvents() {
 
   $('itemForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (!isAdminUser()) return;
     const payload = {
       isEdit: $('itemIsEdit').value === 'true',
       originalSku: $('itemOriginalSku').value,
@@ -2563,6 +3001,7 @@ function bindEvents() {
       qty: Number($('itemQty').value || 0),
       minStock: Number($('itemMinStock').value || 0),
       location: $('itemLocation').value.trim(),
+      expiryDate: $('itemExpiryDate') ? $('itemExpiryDate').value : '',
       note: $('itemNote').value.trim(),
       actor: (state.currentUser && state.currentUser.fullName) || $('txActor').value.trim() || 'ผู้ดูแลคลัง'
     };
@@ -2695,14 +3134,23 @@ function bindEvents() {
       showToast('กรุณาระบุชื่อผู้ยืม', true);
       return;
     }
+    if (!borrowSigHasInk) {
+      showToast('กรุณาเซ็นลายเซ็นผู้ยืมก่อนยืนยัน', true);
+      if ($('borrowSignatureCanvas')) {
+        $('borrowSignatureCanvas').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      return;
+    }
     try {
       await apiBorrowTool({
         toolId: $('borrowToolId').value,
         borrower,
         department: $('borrowerDeptInput').value,
         dueDate: $('borrowDueDateInput').value,
-        note: $('borrowNoteInput').value.trim()
+        note: $('borrowNoteInput').value.trim(),
+        signature: exportBorrowSignatureDataUrl()
       });
+      clearBorrowSignaturePad();
       $('borrowDialog').close();
       showToast('บันทึกการยืมอุปกรณ์เรียบร้อยแล้ว');
     } catch (err) {
@@ -2745,6 +3193,68 @@ function bindEvents() {
   $('userSearchInput').addEventListener('input', renderUsersView);
   $('exportCsvBtn').addEventListener('click', () => exportCsvList(state.transactions, 'office-inventory-history'));
 
+  // Admin Settings: Categories, Tool Categories, Departments
+  const wireTagAdder = (btnId, preferredInputId, listKey, label) => {
+    const btn = $(btnId);
+    if (!btn) return;
+    const getInput = () => $(preferredInputId) || (btn.parentElement ? btn.parentElement.querySelector('input') : null);
+    const addValue = () => {
+      if (!isAdminUser()) return;
+      const input = getInput();
+      if (!input) return;
+      const val = input.value.trim();
+      if (!val) {
+        showToast('กรุณากรอก' + label, true);
+        input.focus();
+        return;
+      }
+      if (state[listKey].includes(val)) {
+        showToast(label + ' "' + val + '" มีอยู่แล้ว', true);
+        input.focus();
+        return;
+      }
+      state[listKey].push(val);
+      input.value = '';
+      renderAdminSettingsView();
+      renderSelectOptions();
+      input.focus();
+    };
+    btn.addEventListener('click', addValue);
+    const inputEl = getInput();
+    if (inputEl) {
+      inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addValue();
+        }
+      });
+    }
+  };
+
+  wireTagAdder('addCatBtn', 'newCatInput', 'categories', 'หมวดหมู่สินค้า');
+  wireTagAdder('addToolCatBtn', 'newToolCatInput', 'toolCategories', 'หมวดหมู่อุปกรณ์');
+  wireTagAdder('addDeptBtn', 'newDeptInput', 'departments', 'ชื่อแผนก/ฝ่าย');
+
+  if ($('saveAdminSettingsBtn')) {
+    $('saveAdminSettingsBtn').addEventListener('click', async () => {
+      if (!isAdminUser()) return;
+      if (state.categories.length === 0 || state.toolCategories.length === 0 || state.departments.length === 0) {
+        showToast('ต้องมีรายการอย่างน้อย 1 รายการในแต่ละหมวดหมู่และแผนก', true);
+        return;
+      }
+      try {
+        await apiSaveSettings({
+          categories: state.categories,
+          departments: state.departments,
+          toolCategories: state.toolCategories
+        });
+        showToast('บันทึกการตั้งค่าหมวดหมู่และแผนกเรียบร้อยแล้ว');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  }
+
   // Delegated actions across Dashboard, Counter, Items, Alerts, History, Users
   document.body.addEventListener('click', async (e) => {
     const pageBtn = e.target.closest('[data-page-target]');
@@ -2785,13 +3295,38 @@ function bindEvents() {
       openReturnDialog(returnBtn.dataset.returnTool);
       return;
     }
+    const removeTagBtn = e.target.closest('[data-remove-tag]');
+    if (removeTagBtn) {
+      if (!isAdminUser()) return;
+      const tagType = removeTagBtn.dataset.removeTag;
+      const tagVal = removeTagBtn.dataset.tagValue;
+      const keyMap = { cat: 'categories', toolCat: 'toolCategories', dept: 'departments' };
+      const listKey = keyMap[tagType];
+      if (listKey && Array.isArray(state[listKey])) {
+        if (state[listKey].length <= 1) {
+          showToast('ต้องเหลือรายการอย่างน้อย 1 รายการ', true);
+          return;
+        }
+        state[listKey] = state[listKey].filter(v => v !== tagVal);
+        renderAdminSettingsView();
+        renderSelectOptions();
+      }
+      return;
+    }
+    const toolSigBtn = e.target.closest('[data-view-tool-sig]');
+    if (toolSigBtn) {
+      openToolSignaturePreview(toolSigBtn.dataset.viewToolSig);
+      return;
+    }
     const editToolBtn = e.target.closest('[data-edit-tool]');
     if (editToolBtn) {
+      if (!isAdminUser()) return;
       openToolDialog(editToolBtn.dataset.editTool);
       return;
     }
     const delToolBtn = e.target.closest('[data-delete-tool]');
     if (delToolBtn && !delToolBtn.disabled) {
+      if (!isAdminUser()) return;
       const tid = delToolBtn.dataset.deleteTool;
       const tool = state.tools.find(t => t.toolId === tid);
       if (tool && window.confirm(`ยืนยันลบอุปกรณ์ "${tool.name}" (${tid}) ออกจากคลัง?`)) {
@@ -2833,11 +3368,13 @@ function bindEvents() {
     }
     const editBtn = e.target.closest('[data-edit-item]');
     if (editBtn) {
+      if (!isAdminUser()) return;
       openItemDialog(editBtn.dataset.editItem);
       return;
     }
     const delBtn = e.target.closest('[data-delete-item]');
     if (delBtn) {
+      if (!isAdminUser()) return;
       const sku = delBtn.dataset.deleteItem;
       const item = state.items.find(i => i.sku === sku);
       if (item && window.confirm(`ยืนยันลบสินค้า "${item.name}" (${sku}) ออกจากคลัง?`)) {
@@ -2884,6 +3421,7 @@ async function init() {
   registerServiceWorker();
   initTheme();
   initSignaturePad();
+  initBorrowSignaturePad();
   bindEvents();
 
   try {
@@ -2892,6 +3430,7 @@ async function init() {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.user && parsed.expiresAt && Date.now() < parsed.expiresAt) {
         state.currentUser = parsed.user;
+        state.authToken = parsed.token || '';
       } else {
         localStorage.removeItem(STORAGE_KEYS.sessionUser);
       }

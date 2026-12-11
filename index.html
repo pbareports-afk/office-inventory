@@ -144,6 +144,13 @@
             <span class="sidebar-btn-label">จัดการผู้ใช้งาน</span>
             <span class="nav-count" id="navUsersCount">0</span>
           </button>
+          <button type="button" class="sidebar-btn" role="tab" data-view="admin-settings" aria-selected="false" aria-controls="view-admin-settings" aria-label="ตั้งค่าหมวดหมู่และแผนก" title="ตั้งค่าหมวดหมู่/แผนก">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
+              <circle cx="10" cy="10" r="3"></circle>
+              <path d="M10 2v2M10 16v2M2 10h2M16 10h2M4.3 4.3l1.4 1.4M14.3 14.3l1.4 1.4M15.7 4.3l-1.4 1.4M5.7 14.3l-1.4 1.4"></path>
+            </svg>
+            <span class="sidebar-btn-label">ตั้งค่าหมวดหมู่/แผนก</span>
+          </button>
         </div>
       </nav>
 
@@ -242,6 +249,14 @@
               <span class="metric-label">รายการรับ-เบิกวันนี้</span>
               <span class="metric-value" id="statTodayTx">0</span>
             </div>
+            <div class="metric-cell" id="statBorrowedCard">
+              <span class="metric-label">อุปกรณ์กำลังถูกยืม / เกินกำหนด</span>
+              <span class="metric-value" id="statBorrowedTools">0</span>
+            </div>
+            <div class="metric-cell" id="statExpiringCard">
+              <span class="metric-label">สินค้าใกล้หมดอายุ (30 วัน)</span>
+              <span class="metric-value" id="statExpiringCount">0</span>
+            </div>
           </div>
 
           <div class="dashboard-grid">
@@ -266,6 +281,17 @@
               </div>
               <ul id="dashRecentList" class="mini-log-list"></ul>
             </div>
+
+            <div class="panel panel-span-full">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">อุปกรณ์ที่กำลังถูกยืม / เกินกำหนดคืน</h2>
+                  <p class="panel-desc">รายการอุปกรณ์ที่อยู่ระหว่างการยืมและรายการที่เลยกำหนดคืน</p>
+                </div>
+                <button type="button" class="btn btn-sm" data-view="tools">จัดการยืม-คืน</button>
+              </div>
+              <ul id="dashBorrowedList" class="alert-list"></ul>
+            </div>
           </div>
         </section>
 
@@ -283,7 +309,7 @@
               <div class="mode-switch" role="group" aria-label="เลือกประเภทรายการ">
                 <button type="button" class="mode-btn" data-mode="OUT" aria-pressed="true">เบิกออก (-)</button>
                 <button type="button" class="mode-btn" data-mode="IN" aria-pressed="false">รับเข้า (+)</button>
-                <button type="button" class="mode-btn" data-mode="ADJUST" aria-pressed="false">ปรับยอดจริง</button>
+                <button type="button" id="adjustModeBtn" class="mode-btn" data-mode="ADJUST" aria-pressed="false">ปรับยอดจริง</button>
               </div>
 
               <div class="scan-bar">
@@ -448,6 +474,7 @@
                     <th>ผู้ยืม / ผู้คืน</th>
                     <th>กำหนดคืน</th>
                     <th>หมายเหตุ</th>
+                    <th>ลายเซ็น</th>
                   </tr>
                 </thead>
                 <tbody id="toolLogsTableBody"></tbody>
@@ -514,6 +541,16 @@
               </div>
             </div>
             <div id="alertsContainer"></div>
+          </div>
+
+          <div class="panel" style="margin-top: 20px;">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">สินค้าใกล้หมดอายุ / หมดอายุแล้ว (ภายใน 30 วัน)</h2>
+                <p class="panel-desc">แสดงรายการสินค้าที่ระบุวันหมดอายุและใกล้ครบกำหนดหรือเลยกำหนดแล้ว</p>
+              </div>
+            </div>
+            <div id="expiringContainer"></div>
           </div>
         </section>
 
@@ -615,6 +652,66 @@
           </div>
 
           <div class="mobile-cards" id="usersMobileCards"></div>
+        </section>
+
+        <!-- VIEW 7: Admin Settings (Categories & Departments) -->
+        <section id="view-admin-settings" class="view-panel" role="tabpanel" aria-label="ตั้งค่าหมวดหมู่และแผนก" hidden>
+          <div class="settings-grid">
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">หมวดหมู่สินค้า</h2>
+                  <p class="panel-desc">จัดการรายชื่อหมวดหมู่ที่ใช้ในคลังสินค้า</p>
+                </div>
+              </div>
+              <div id="catTagsList" class="tag-list"></div>
+              <div class="field settings-add-field">
+                <label for="newCatInput">เพิ่มหมวดหมู่สินค้าใหม่</label>
+                <div class="settings-add-row">
+                  <input type="text" id="newCatInput" placeholder="เพิ่มหมวดหมู่สินค้าใหม่">
+                  <button type="button" id="addCatBtn" class="btn btn-sm btn-primary">เพิ่ม</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">หมวดหมู่อุปกรณ์และเครื่องมือ</h2>
+                  <p class="panel-desc">จัดการรายชื่อหมวดหมู่สำหรับระบบยืม-คืนอุปกรณ์</p>
+                </div>
+              </div>
+              <div id="toolCatTagsList" class="tag-list"></div>
+              <div class="field settings-add-field">
+                <label for="newToolCatInput">เพิ่มหมวดหมู่อุปกรณ์ใหม่</label>
+                <div class="settings-add-row">
+                  <input type="text" id="newToolCatInput" placeholder="เพิ่มหมวดหมู่อุปกรณ์ใหม่">
+                  <button type="button" id="addToolCatBtn" class="btn btn-sm btn-primary">เพิ่ม</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="panel-title">รายชื่อแผนก / ฝ่าย</h2>
+                  <p class="panel-desc">จัดการรายชื่อแผนกสำหรับผู้ใช้งาน การเบิก และยืมอุปกรณ์</p>
+                </div>
+              </div>
+              <div id="deptTagsList" class="tag-list"></div>
+              <div class="field settings-add-field">
+                <label for="newDeptInput">เพิ่มชื่อแผนกใหม่</label>
+                <div class="settings-add-row">
+                  <input type="text" id="newDeptInput" placeholder="เพิ่มชื่อแผนกใหม่">
+                  <button type="button" id="addDeptBtn" class="btn btn-sm btn-primary">เพิ่ม</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-action-bar">
+            <button type="button" id="saveAdminSettingsBtn" class="btn btn-primary">บันทึกการตั้งค่าทั้งหมด</button>
+          </div>
         </section>
       </main>
 
@@ -719,9 +816,15 @@
           </div>
         </div>
 
-        <div class="field">
-          <label for="itemLocation">ตำแหน่งจัดเก็บ (ชั้นวาง / ตู้)</label>
-          <input type="text" id="itemLocation" placeholder="เช่น ตู้ A ชั้น 2">
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="itemLocation">ตำแหน่งจัดเก็บ (ชั้นวาง / ตู้)</label>
+            <input type="text" id="itemLocation" placeholder="เช่น ตู้ A ชั้น 2">
+          </div>
+          <div class="field">
+            <label for="itemExpiryDate">วันหมดอายุ (ไม่บังคับ เช่น หมวดยา)</label>
+            <input type="date" id="itemExpiryDate">
+          </div>
         </div>
 
         <div class="field">
@@ -1006,6 +1109,18 @@
         <div class="field">
           <label for="borrowNoteInput">หมายเหตุการใช้งาน</label>
           <input type="text" id="borrowNoteInput" placeholder="เช่น ใช้ติดป้ายงานประชุมห้องใหญ่">
+        </div>
+
+        <div class="signature-box" style="margin-bottom:0;">
+          <div class="signature-head">
+            <label for="borrowSignatureCanvas">ลายเซ็นผู้ยืมอุปกรณ์ *</label>
+            <button type="button" id="clearBorrowSigBtn" class="btn btn-sm">ล้างลายเซ็น</button>
+          </div>
+          <div class="signature-pad-wrap">
+            <canvas id="borrowSignatureCanvas" class="signature-canvas" width="480" height="140" aria-label="ช่องเซ็นลายเซ็นผู้ยืมอุปกรณ์"></canvas>
+            <div class="signature-guide" aria-hidden="true"></div>
+          </div>
+          <div id="borrowSigStatus" class="signature-status">ใช้นิ้วหรือเมาส์เซ็นชื่อลงในกรอบด้านบนก่อนกดยืนยันการยืม</div>
         </div>
       </div>
       <div class="dialog-foot">
