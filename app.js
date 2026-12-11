@@ -415,34 +415,62 @@ function compressImageToDataUrl(file) {
       const img = new Image();
       img.onerror = () => reject(new Error('ไฟล์นี้ไม่ใช่รูปภาพที่รองรับ'));
       img.onload = () => {
-        const maxDim = 320;
-        let w = img.width;
-        let h = img.height;
-        if (w > maxDim || h > maxDim) {
-          if (w >= h) {
-            h = Math.round((h * maxDim) / w);
-            w = maxDim;
-          } else {
-            w = Math.round((w * maxDim) / h);
-            h = maxDim;
+        // Test WebP support (gives 35-50% smaller files at much higher sharpness than JPEG)
+        const testCanvas = document.createElement('canvas');
+        testCanvas.width = 2;
+        testCanvas.height = 2;
+        const supportsWebp = testCanvas.toDataURL('image/webp').startsWith('data:image/webp');
+        const mime = supportsWebp ? 'image/webp' : 'image/jpeg';
+
+        // Adaptive quality/resolution steps: keep image as sharp as possible under 46,500 chars
+        const steps = [
+          [900, 0.85],
+          [900, 0.72],
+          [760, 0.78],
+          [760, 0.65],
+          [640, 0.74],
+          [640, 0.60],
+          [520, 0.68],
+          [420, 0.62]
+        ];
+
+        const MAX_CHARS = 46500;
+        let bestDataUrl = '';
+
+        for (const [maxDim, quality] of steps) {
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+
+          bestDataUrl = canvas.toDataURL(mime, quality);
+          if (bestDataUrl.length <= MAX_CHARS) {
+            resolve(bestDataUrl);
+            return;
           }
         }
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        let dataUrl = canvas.toDataURL('image/jpeg', 0.72);
-        if (dataUrl.length > 44000) {
-          dataUrl = canvas.toDataURL('image/jpeg', 0.5);
-        }
-        if (dataUrl.length > 47000) {
+
+        if (bestDataUrl && bestDataUrl.length <= 47800) {
+          resolve(bestDataUrl);
+        } else {
           reject(new Error('ไฟล์รูปภาพมีรายละเอียดสูงเกินไป กรุณาเลือกรูปอื่น'));
-          return;
         }
-        resolve(dataUrl);
       };
       img.src = reader.result;
     };
@@ -1589,7 +1617,10 @@ function renderToolsView() {
     $('toolsGrid').innerHTML = pageSlice.map(t => {
       const isBorrowed = t.status === 'BORROWED';
       const photoHtml = t.photo
-        ? `<img src="${escapeHtml(t.photo)}" width="320" height="200" alt="รูปอุปกรณ์ ${escapeHtml(t.name)}">`
+        ? `<button type="button" class="tool-photo-btn" data-view-tool-photo="${escapeHtml(t.toolId)}" aria-label="กดดูรูปภาพขนาดใหญ่ของ ${escapeHtml(t.name)}">
+             <img src="${escapeHtml(t.photo)}" width="320" height="200" alt="รูปอุปกรณ์ ${escapeHtml(t.name)}">
+             <span class="tool-photo-hint" aria-hidden="true">กดดูรูป</span>
+           </button>`
         : `<div class="tool-photo-empty" aria-hidden="true">
              <svg width="28" height="28" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square">
                <path d="M13.5 3.5a3.5 3.5 0 0 0-4.4 4.4L3 14v3h3l6.1-6.1a3.5 3.5 0 0 0 4.4-4.4l-2 2-2-2 2-2Z"></path>
@@ -1749,6 +1780,21 @@ function openBorrowDialog(toolId) {
   }
   $('borrowDialog').showModal();
   $('borrowerNameInput').focus();
+}
+
+function openToolPhotoViewer(toolId) {
+  const t = state.tools.find(x => x.toolId === toolId);
+  if (!t || !t.photo) return;
+  $('photoDialogTitle').textContent = t.name;
+  $('photoDialogMeta').innerHTML = `
+    รหัส: <strong class="mono">${escapeHtml(t.toolId)}</strong>
+    ${t.serialNo ? ` | S/N: <span class="mono">${escapeHtml(t.serialNo)}</span>` : ''}
+    | สถานะ: <strong>${t.status === 'BORROWED' ? 'ถูกยืมแล้ว (' + escapeHtml(t.borrower) + ')' : 'ว่าง (พร้อมยืม)'}</strong>
+  `;
+  const img = $('photoDialogImg');
+  img.src = t.photo;
+  img.alt = 'รูปภาพอุปกรณ์ ' + t.name;
+  $('photoDialog').showModal();
 }
 
 function openReturnDialog(toolId) {
@@ -2234,6 +2280,10 @@ function bindEvents() {
 
   $('scannerDialog').addEventListener('close', stopScanner);
 
+  $('photoDialog').addEventListener('click', (e) => {
+    if (e.target === $('photoDialog')) $('photoDialog').close();
+  });
+
   // Mode buttons & Signature clear
   document.querySelectorAll('.mode-btn').forEach(btn => {
     btn.addEventListener('click', () => setTxMode(btn.dataset.mode));
@@ -2636,6 +2686,11 @@ function bindEvents() {
         renderToolsView();
         $('view-tools').scrollIntoView({ behavior: 'smooth', block: 'start' });
       }
+      return;
+    }
+    const viewPhotoBtn = e.target.closest('[data-view-tool-photo]');
+    if (viewPhotoBtn) {
+      openToolPhotoViewer(viewPhotoBtn.dataset.viewToolPhoto);
       return;
     }
     const borrowBtn = e.target.closest('[data-borrow-tool]');

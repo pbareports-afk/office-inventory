@@ -1040,6 +1040,27 @@
     </form>
   </dialog>
 
+  <!-- DIALOG 10: Tool Photo Lightbox -->
+  <dialog id="photoDialog" class="app-dialog is-wide" aria-labelledby="photoDialogTitle">
+    <div class="dialog-head">
+      <h2 id="photoDialogTitle">รูปภาพอุปกรณ์</h2>
+      <button type="button" class="btn btn-icon" data-close-dialog="photoDialog" aria-label="ปิดหน้าต่างดูรูปภาพ">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div id="photoDialogMeta" class="field-hint" style="color: var(--ink-primary);"></div>
+      <div class="photo-viewer-frame">
+        <img id="photoDialogImg" src="" width="720" height="480" alt="รูปภาพอุปกรณ์ขนาดใหญ่">
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button type="button" class="btn" data-close-dialog="photoDialog">ปิด</button>
+    </div>
+  </dialog>
+
   <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
   <script type="module" src="./app.js"></script>
