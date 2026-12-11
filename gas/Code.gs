@@ -334,7 +334,9 @@ function changePassword_(body) {
 
 function upsertUser_(body) {
   const { usersSheet } = setupSheets();
-  const username = String(body.username || '').trim().toLowerCase();
+  const isEdit = Boolean(body.isEdit);
+  const originalUsername = String(body.originalUsername || body.username || '').trim().toLowerCase();
+  const username = String(body.username || originalUsername || '').trim().toLowerCase();
   const password = String(body.password || '');
   const fullName = String(body.fullName || '').trim();
   const department = String(body.department || '').trim();
@@ -348,6 +350,43 @@ function upsertUser_(body) {
   }
 
   const rows = usersSheet.getDataRange().getValues();
+  if (isEdit) {
+    let targetRow = -1;
+    let prevRole = '';
+    let adminCount = 0;
+    for (let i = 1; i < rows.length; i++) {
+      const active = rows[i][5] === '' ? true : String(rows[i][5]).toUpperCase() !== 'FALSE';
+      if (!active) continue;
+      const r = String(rows[i][4] || 'STAFF').trim().toUpperCase();
+      if (r === 'ADMIN') adminCount++;
+      const rowUser = String(rows[i][0] || '').trim().toLowerCase();
+      if (rowUser === originalUsername) {
+        targetRow = i + 1;
+        prevRole = r;
+      }
+    }
+    if (targetRow === -1) {
+      return { ok: false, error: 'ไม่พบผู้ใช้งาน ' + originalUsername };
+    }
+    if (prevRole === 'ADMIN' && role !== 'ADMIN' && adminCount <= 1) {
+      return { ok: false, error: 'ไม่สามารถลดสิทธิ์ผู้ดูแลระบบคนสุดท้ายได้' };
+    }
+    if (password && password.length < 4) {
+      return { ok: false, error: 'รหัสผ่านใหม่ต้องมีอย่างน้อย 4 ตัวอักษร' };
+    }
+    const nextHash = password ? sha256Hex_(password) : rows[targetRow - 1][1];
+    usersSheet.getRange(targetRow, 2, 1, 4).setValues([[
+      nextHash,
+      fullName,
+      department,
+      role
+    ]]);
+    return {
+      ok: true,
+      users: readUsersList_(usersSheet)
+    };
+  }
+
   for (let i = 1; i < rows.length; i++) {
     const rowUser = String(rows[i][0] || '').trim().toLowerCase();
     const active = rows[i][5] === '' ? true : String(rows[i][5]).toUpperCase() !== 'FALSE';

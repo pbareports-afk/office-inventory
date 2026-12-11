@@ -649,6 +649,21 @@ async function apiUpsertUser(payload) {
     try {
       const data = await postToGas({ action: 'upsertUser', ...payload });
       state.users = data.users || [];
+      if (payload.isEdit && state.currentUser && state.currentUser.username.toLowerCase() === String(payload.originalUsername || '').toLowerCase()) {
+        const updatedSelf = state.users.find(u => u.username.toLowerCase() === state.currentUser.username.toLowerCase());
+        if (updatedSelf) {
+          state.currentUser = { ...state.currentUser, fullName: updatedSelf.fullName, department: updatedSelf.department, role: updatedSelf.role };
+          const raw = localStorage.getItem(STORAGE_KEYS.sessionUser);
+          if (raw) {
+            try {
+              const parsed = JSON.parse(raw);
+              parsed.user = state.currentUser;
+              localStorage.setItem(STORAGE_KEYS.sessionUser, JSON.stringify(parsed));
+            } catch (_) {}
+          }
+          renderAuthState();
+        }
+      }
       renderUsersView();
       renderSummary();
     } finally {
@@ -658,6 +673,36 @@ async function apiUpsertUser(payload) {
   }
 
   const users = readLocalUsers();
+  if (payload.isEdit) {
+    const orig = String(payload.originalUsername || '').trim().toLowerCase();
+    const idx = users.findIndex(u => u.username.toLowerCase() === orig);
+    if (idx === -1) throw new Error('ไม่พบผู้ใช้งานที่ต้องการแก้ไข');
+    const nextRole = payload.role === 'ADMIN' ? 'ADMIN' : 'STAFF';
+    const adminCount = users.filter(u => u.role === 'ADMIN').length;
+    if (users[idx].role === 'ADMIN' && nextRole !== 'ADMIN' && adminCount <= 1) {
+      throw new Error('ไม่สามารถลดสิทธิ์ผู้ดูแลระบบคนสุดท้ายได้');
+    }
+    if (payload.password && payload.password.length < 4) {
+      throw new Error('รหัสผ่านใหม่ต้องมีอย่างน้อย 4 ตัวอักษร');
+    }
+    users[idx] = {
+      ...users[idx],
+      fullName: payload.fullName.trim(),
+      department: payload.department,
+      role: nextRole,
+      password: payload.password ? payload.password : users[idx].password
+    };
+    writeLocalUsers(users);
+    state.users = users.map(({ password, ...rest }) => rest);
+    if (state.currentUser && state.currentUser.username.toLowerCase() === orig) {
+      state.currentUser = { ...state.currentUser, fullName: users[idx].fullName, department: users[idx].department, role: users[idx].role };
+      renderAuthState();
+    }
+    renderUsersView();
+    renderSummary();
+    return;
+  }
+
   const uname = payload.username.trim().toLowerCase();
   if (!/^[a-z0-9._-]{3,32}$/.test(uname)) {
     throw new Error('ชื่อผู้ใช้ต้องเป็นภาษาอังกฤษ ตัวเลข หรือ . _ - (3-32 ตัวอักษร)');
@@ -1549,12 +1594,15 @@ function renderUsersView() {
         <td>${escapeHtml(u.department || '-')}</td>
         <td><span class="chip ${isAdmin ? 'chip-admin' : 'chip-staff'}">${isAdmin ? 'ผู้ดูแลระบบ (Admin)' : 'พนักงาน (Staff)'}</span></td>
         <td class="num-col">
-          <button
-            type="button"
-            class="btn btn-sm btn-danger"
-            data-delete-user="${escapeHtml(u.username)}"
-            ${isSelf ? 'disabled title="ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้"' : ''}
-          >${isSelf ? 'บัญชีปัจจุบัน' : 'ลบผู้ใช้'}</button>
+          <div class="row-actions">
+            <button type="button" class="btn btn-sm" data-edit-user="${escapeHtml(u.username)}">แก้ไข</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger"
+              data-delete-user="${escapeHtml(u.username)}"
+              ${isSelf ? 'disabled title="ไม่สามารถลบบัญชีที่กำลังใช้งานอยู่ได้"' : ''}
+            >${isSelf ? 'บัญชีปัจจุบัน' : 'ลบผู้ใช้'}</button>
+          </div>
         </td>
       </tr>
     `;
@@ -1575,7 +1623,8 @@ function renderUsersView() {
         <div class="item-card-meta">
           <span>แผนก: ${escapeHtml(u.department || '-')}</span>
         </div>
-        <div>
+        <div class="item-card-actions">
+          <button type="button" class="btn btn-sm" data-edit-user="${escapeHtml(u.username)}">แก้ไข</button>
           <button
             type="button"
             class="btn btn-sm btn-danger"
@@ -1586,6 +1635,41 @@ function renderUsersView() {
       </article>
     `;
   }).join('');
+}
+
+function openUserDialog(usernameToEdit = null) {
+  $('userForm').reset();
+  renderSelectOptions();
+
+  if (usernameToEdit) {
+    const u = state.users.find(x => x.username.toLowerCase() === String(usernameToEdit).toLowerCase());
+    if (!u) return;
+    $('userDialogTitle').textContent = 'แก้ไขข้อมูลผู้ใช้งาน';
+    $('userIsEdit').value = 'true';
+    $('userOriginalUsername').value = u.username;
+    $('newUsername').value = u.username;
+    $('newUsername').disabled = true;
+    $('newUserPasswordLabel').textContent = 'รหัสผ่านใหม่ (เว้นว่างหากไม่เปลี่ยน)';
+    $('newUserPassword').required = false;
+    $('newUserPassword').placeholder = 'เว้นว่างไว้หากไม่ต้องการเปลี่ยนรหัสผ่าน';
+    $('newUserFullName').value = u.fullName || '';
+    if (u.department && state.departments.includes(u.department)) {
+      $('newUserDepartment').value = u.department;
+    }
+    $('newUserRole').value = u.role === 'ADMIN' ? 'ADMIN' : 'STAFF';
+    $('userDialog').showModal();
+    $('newUserFullName').focus();
+  } else {
+    $('userDialogTitle').textContent = 'เพิ่มผู้ใช้งานใหม่';
+    $('userIsEdit').value = 'false';
+    $('userOriginalUsername').value = '';
+    $('newUsername').disabled = false;
+    $('newUserPasswordLabel').textContent = 'รหัสผ่าน *';
+    $('newUserPassword').required = true;
+    $('newUserPassword').placeholder = 'อย่างน้อย 4 ตัวอักษร';
+    $('userDialog').showModal();
+    $('newUsername').focus();
+  }
 }
 
 function renderToolsView() {
@@ -2510,17 +2594,15 @@ function bindEvents() {
   });
 
   // Admin: Users CRUD
-  $('addUserBtn').addEventListener('click', () => {
-    $('userForm').reset();
-    renderSelectOptions();
-    $('userDialog').showModal();
-    $('newUsername').focus();
-  });
+  $('addUserBtn').addEventListener('click', () => openUserDialog(null));
 
   $('userForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const isEdit = $('userIsEdit').value === 'true';
     try {
       await apiUpsertUser({
+        isEdit,
+        originalUsername: $('userOriginalUsername').value,
         username: $('newUsername').value.trim(),
         password: $('newUserPassword').value,
         fullName: $('newUserFullName').value.trim(),
@@ -2528,7 +2610,7 @@ function bindEvents() {
         role: $('newUserRole').value
       });
       $('userDialog').close();
-      showToast('เพิ่มผู้ใช้งานใหม่เรียบร้อยแล้ว');
+      showToast(isEdit ? 'อัปเดตข้อมูลผู้ใช้งานเรียบร้อยแล้ว' : 'เพิ่มผู้ใช้งานใหม่เรียบร้อยแล้ว');
     } catch (err) {
       showToast(err.message, true);
     }
@@ -2766,6 +2848,11 @@ function bindEvents() {
           showToast(err.message, true);
         }
       }
+      return;
+    }
+    const editUserBtn = e.target.closest('[data-edit-user]');
+    if (editUserBtn) {
+      openUserDialog(editUserBtn.dataset.editUser);
       return;
     }
     const delUser = e.target.closest('[data-delete-user]');

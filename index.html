@@ -809,13 +809,15 @@
     </div>
     <form id="userForm">
       <div class="dialog-body">
+        <input type="hidden" id="userIsEdit" value="false">
+        <input type="hidden" id="userOriginalUsername" value="">
         <div class="form-grid-2">
           <div class="field">
             <label for="newUsername">ชื่อผู้ใช้ (Username) *</label>
             <input type="text" id="newUsername" required placeholder="ภาษาอังกฤษ เช่น somchai">
           </div>
           <div class="field">
-            <label for="newUserPassword">รหัสผ่าน *</label>
+            <label for="newUserPassword" id="newUserPasswordLabel">รหัสผ่าน *</label>
             <input type="password" id="newUserPassword" required minlength="4" placeholder="อย่างน้อย 4 ตัวอักษร">
           </div>
         </div>
