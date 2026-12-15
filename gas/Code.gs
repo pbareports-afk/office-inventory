@@ -320,10 +320,11 @@ function doPost(e) {
 
     const adminOnlyActions = [
       'upsertUser', 'deleteUser', 'changePassword',
-      'upsertItem', 'deleteItem', 'upsertTool', 'deleteTool', 'saveSettings'
+      'deleteItem', 'upsertTool', 'deleteTool', 'saveSettings'
     ];
     const isAdjustTx = action === 'recordTransaction' && String(body.type || '').toUpperCase() === 'ADJUST';
-    const requiresAdmin = adminOnlyActions.indexOf(action) !== -1 || isAdjustTx;
+    const isEditItem = action === 'upsertItem' && Boolean(body.isEdit);
+    const requiresAdmin = adminOnlyActions.indexOf(action) !== -1 || isAdjustTx || isEditItem;
     const auth = requireAuth_(body.token, requiresAdmin);
     if (!auth.ok) {
       return jsonResponse_(auth);

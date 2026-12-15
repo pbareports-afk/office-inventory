@@ -1372,7 +1372,7 @@ function renderAuthState() {
   $('sidebarUserRole').textContent = (isAdmin ? 'ผู้ดูแลระบบ' : 'พนักงาน') + (u.department ? ' | ' + u.department : '');
   $('sidebarUserInitials').textContent = (u.username || 'US').slice(0, 2).toUpperCase();
 
-  ['adjustModeBtn', 'addItemBtn', 'emptyAddItemBtn', 'dashAddItemBtn', 'addToolBtn', 'emptyAddToolBtn'].forEach(id => {
+  ['adjustModeBtn', 'addToolBtn', 'emptyAddToolBtn'].forEach(id => {
     const el = $(id);
     if (el) el.hidden = !isAdmin;
   });
@@ -2512,7 +2512,7 @@ function openToolSignaturePreview(logId) {
 }
 
 function openItemDialog(skuToEdit = null) {
-  if (!isAdminUser()) return;
+  if (skuToEdit && !isAdminUser()) return;
   const form = $('itemForm');
   form.reset();
   renderSelectOptions();
