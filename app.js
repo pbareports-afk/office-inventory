@@ -1372,7 +1372,7 @@ function renderAuthState() {
   $('sidebarUserRole').textContent = (isAdmin ? 'ผู้ดูแลระบบ' : 'พนักงาน') + (u.department ? ' | ' + u.department : '');
   $('sidebarUserInitials').textContent = (u.username || 'US').slice(0, 2).toUpperCase();
 
-  ['adjustModeBtn', 'addToolBtn', 'emptyAddToolBtn'].forEach(id => {
+  ['adjustModeBtn'].forEach(id => {
     const el = $(id);
     if (el) el.hidden = !isAdmin;
   });
@@ -2220,7 +2220,7 @@ function renderToolsView() {
 }
 
 function openToolDialog(toolIdToEdit = null) {
-  if (!isAdminUser()) return;
+  if (toolIdToEdit && !isAdminUser()) return;
   $('toolForm').reset();
   renderSelectOptions();
   $('toolPhotoData').value = '';
@@ -3104,8 +3104,10 @@ function bindEvents() {
 
   $('toolForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const isEdit = $('toolIsEdit').value === 'true';
+    if (isEdit && !isAdminUser()) return;
     const payload = {
-      isEdit: $('toolIsEdit').value === 'true',
+      isEdit,
       originalToolId: $('toolOriginalId').value,
       toolId: $('toolIdInput').value.trim(),
       name: $('toolNameInput').value.trim(),
