@@ -1584,7 +1584,7 @@ function renderSlip() {
         <p>${state.items.length === 0
           ? 'คลังสินค้ายังว่างอยู่ กดเพิ่มสินค้าใหม่แล้วสแกนบาร์โค้ดจากตัวสินค้าจริงได้เลย'
           : 'สแกนบาร์โค้ดจากตัวสินค้า หรือพิมพ์ค้นหาสินค้าด้านบนเพื่อเพิ่มรายการ'}</p>
-        ${state.items.length === 0 && isAdminUser() ? `
+        ${state.items.length === 0 ? `
           <div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">
             <button type="button" class="btn btn-primary" data-action="open-add-item">เพิ่มสินค้าใหม่</button>
             ${!isSheetsConnected() ? '<button type="button" class="btn" data-action="seed-sample">เติมตัวอย่าง 3 รายการ</button>' : ''}
@@ -2990,9 +2990,10 @@ function bindEvents() {
 
   $('itemForm').addEventListener('submit', async (e) => {
     e.preventDefault();
-    if (!isAdminUser()) return;
+    const isEdit = $('itemIsEdit').value === 'true';
+    if (isEdit && !isAdminUser()) return;
     const payload = {
-      isEdit: $('itemIsEdit').value === 'true',
+      isEdit,
       originalSku: $('itemOriginalSku').value,
       sku: $('itemSku').value.trim(),
       name: $('itemName').value.trim(),
